@@ -226,12 +226,345 @@ class TestSelectionAndSizing(unittest.TestCase):
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["mode"], "dry-run")
         self.assertTrue(doc["out_of_class_refused"])
+        self.assertTrue(doc["event_cap_blocked"])
+        self.assertTrue(doc["vwap_guard_blocked"])
+        self.assertAlmostEqual(doc["parsed_avg_cost"], 0.978, places=6)
+        self.assertEqual(doc["carry_picked_symbols"], ["ELECTION_WIN_NO.POLYMARKET"])
         self.assertEqual(doc["tagged_share"], 1.0)
         self.assertLess(doc["max_pos_frac_cap"], 0.10)
         self.assertGreater(doc["sample_mppm_gamma10_smooth"], doc["sample_mppm_gamma10_noisy"])
+        self.assertGreaterEqual(len(doc["planned_orders"]), 2)
+        self.assertTrue(any(o["symbol"].endswith("_NO.POLYMARKET") for o in doc["planned_orders"]))
+        self.assertTrue(any(o["symbol"].endswith("_YES.POLYMARKET") for o in doc["planned_orders"]))
         for order in doc["planned_orders"]:
             self.assertEqual(order["asset_class"], "prediction")
             self.assertRegex(order["client_order_id"], re.compile(r"^mf1\.[0-9a-f]{8}\.[1-9][0-9]*$"))
+
+
+class TestV2DualEngine(unittest.TestCase):
+    def test_exact_fee_model_and_net_yield(self) -> None:
+        self.assertAlmostEqual(bot.taker_fee_per_share(0.50), 0.0125, places=10)
+        self.assertAlmostEqual(bot.taker_fee_rate(0.50), 0.025, places=10)
+        self.assertAlmostEqual(bot.taker_fee_per_share(0.98), 0.05 * 0.98 * 0.02, places=10)
+        self.assertAlmostEqual(bot.taker_fee_rate(0.98), 0.05 * 0.02, places=10)
+        # Net yield at 0.980: (0.02/0.98) - 0.001 = 0.019408...
+        expected_ny = (0.02 / 0.98) - (0.05 * 0.02)
+        self.assertAlmostEqual(bot.compute_carry_net_yield(0.98), expected_ny, places=9)
+        self.assertAlmostEqual(bot.compute_carry_net_yield(0.993), (0.007 / 0.993) - (0.05 * 0.007), places=9)
+        # Target fraction interpolates smoothly from 4.5%..8.5%.
+        self.assertEqual(bot.compute_carry_target_fraction(0.0044), 0.0)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0045), 0.045, places=9)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0080), 0.085, places=9)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0200, max_pos_frac=0.07), 0.07, places=9)
+
+    def test_select_carry_allows_no_and_excludes_post_race_close(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        contracts = [
+            bot.Contract("SOON_NO.POLYMARKET", "t_no", 50_000.0, now + 12.0 * 3600.0),
+            bot.Contract("POST_RACE_NO.POLYMARKET", "t_post", 90_000.0, bot.CARRY_MAX_END_TS + 60.0),
+            bot.Contract("TOO_SOON_YES.POLYMARKET", "t_tiny", 90_000.0, now + 0.1 * 3600.0),
+            bot.Contract("WIDE_CARRY_NO.POLYMARKET", "t_wide", 90_000.0, now + 12.0 * 3600.0),
+            bot.Contract("THIN_CARRY_NO.POLYMARKET", "t_thin", 90_000.0, now + 12.0 * 3600.0),
+            bot.Contract("LOW_YIELD_NO.POLYMARKET", "t_lowy", 90_000.0, now + 12.0 * 3600.0),
+        ]
+        books = {
+            "t_no": bot.BookQuote(0.976, 0.980, touch_ask_usd=900.0, near_bid_usd=2_500.0),
+            "t_post": bot.BookQuote(0.976, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_tiny": bot.BookQuote(0.976, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_wide": bot.BookQuote(0.960, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_thin": bot.BookQuote(0.976, 0.980, touch_ask_usd=200.0, near_bid_usd=5_000.0),
+            "t_lowy": bot.BookQuote(0.992, 0.995, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
+        }
+        picked = bot.select_carry_contracts(contracts, books, now=now)
+        self.assertEqual([c.symbol for c in picked], ["SOON_NO.POLYMARKET"])
+
+    def test_event_cap_and_anti_hedging(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 10.0 * 3600.0
+        quote = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 2000.0), (0.974, 2000.0)),
+            asks=((0.980, 2000.0),),
+            touch_ask_usd=1_960.0,
+            near_bid_usd=3_900.0,
+        )
+        # Event exposure already at 12.5% of $10,000 leaves only $50 (< $120 min trade).
+        plan, reason = bot.evaluate_carry_order_plan(
+            symbol="STRIKE_B_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=quote,
+            ends_at=now + 6.0 * 3600.0,
+            event_id="evt_rates",
+            event_exposure=1_250.0,
+            now=now,
+        )
+        self.assertIsNone(plan)
+        self.assertEqual(reason, "event_cap")
+
+        # Opposite side of same market_stem is blocked.
+        hedge_plan, hedge_reason = bot.evaluate_carry_order_plan(
+            symbol="STRIKE_B_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=quote,
+            ends_at=now + 6.0 * 3600.0,
+            held_stems={"STRIKE_B.POLYMARKET": "STRIKE_B_YES.POLYMARKET"},
+            now=now,
+        )
+        self.assertIsNone(hedge_plan)
+        self.assertEqual(hedge_reason, "opposite_side_held")
+
+    def test_simulate_sell_vwap_and_mark_to_book_guard(self) -> None:
+        bids = ((0.980, 100.0), (0.970, 100.0))
+        self.assertAlmostEqual(bot.simulate_sell_vwap(bids, 50.0) or 0.0, 0.980, places=9)
+        self.assertAlmostEqual(bot.simulate_sell_vwap(bids, 200.0) or 0.0, 0.975, places=9)
+        self.assertIsNone(bot.simulate_sell_vwap(bids, 201.0))
+        self.assertIsNone(bot.simulate_sell_vwap((), 10.0))
+        self.assertIsNone(bot.simulate_sell_vwap(bids, 0.0))
+
+        now = bot.CARRY_MAX_END_TS - 10.0 * 3600.0
+        thin_quote = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 50.0), (0.950, 200.0), (0.900, 1000.0)),
+            asks=((0.980, 1500.0),),
+            touch_ask_usd=1_470.0,
+            near_bid_usd=1_300.0,
+        )
+        plan, reason = bot.evaluate_carry_order_plan(
+            symbol="THIN_BID_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=thin_quote,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNone(plan)
+        self.assertTrue(reason.startswith("mark_drag_"))
+
+    def test_positions_avg_cost_priority(self) -> None:
+        doc = {
+            "items": [
+                {
+                    "symbol": "TEST_NO.POLYMARKET",
+                    "qty": "250.5",
+                    "avg_cost": "0.962",
+                    "avg_entry_price": "0.910",
+                    "event_id": "evt_123",
+                    "mark_price": "0.970",
+                }
+            ]
+        }
+        parsed = bot.parse_positions(doc)
+        pos = parsed["TEST_NO.POLYMARKET"]
+        self.assertAlmostEqual(pos.avg_entry_price or 0.0, 0.962, places=9)
+        self.assertEqual(pos.event_id, "evt_123")
+        self.assertAlmostEqual(pos.mark_price or 0.0, 0.970, places=9)
+
+    def test_carry_hold_to_settlement_vs_emergency_stop(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 8.0 * 3600.0
+        # High price (0.995) MUST NOT trigger safety_max_price or mean_reversion_exit.
+        hold_quote = bot.BookQuote(0.994, 0.996, bids=((0.994, 2000.0),), touch_ask_usd=1_500.0, near_bid_usd=2_000.0)
+        hold_plan = bot.compute_order_plan(
+            symbol="CARRY_HOLD_NO.POLYMARKET",
+            closes=[0.960] * 12 + [0.995],
+            equity=10_000.0,
+            position=bot.PositionInfo(qty=500.0, qty_text="500", avg_entry_price=0.960),
+            quote=hold_quote,
+            ends_at=now + 4.0 * 3600.0,
+            now=now,
+            is_carry=True,
+        )
+        self.assertIsNone(hold_plan)
+
+        # Thesis-break emergency stop: best_bid <= min(0.960 - 0.065, 0.88) = 0.88.
+        crash_quote = bot.BookQuote(0.875, 0.885, bids=((0.875, 2000.0),))
+        stop_plan = bot.compute_order_plan(
+            symbol="CARRY_HOLD_NO.POLYMARKET",
+            closes=[0.960, 0.880],
+            equity=10_000.0,
+            position=bot.PositionInfo(qty=500.0, qty_text="500", avg_entry_price=0.960),
+            quote=crash_quote,
+            ends_at=now + 4.0 * 3600.0,
+            now=now,
+            is_carry=True,
+        )
+        self.assertIsNotNone(stop_plan)
+        assert stop_plan is not None
+        self.assertEqual(stop_plan.side, "sell")
+        self.assertEqual(stop_plan.reason, "carry_emergency_stop")
+        self.assertEqual(stop_plan.qty, "500")
+
+    def test_price_history_parsing_and_mr_fee_hurdle(self) -> None:
+        raw = {
+            "history": [
+                {"t": 200, "p": 0.55},
+                {"t": 100, "p": 0.54},
+                {"t": 300, "p": 1.0},  # invalid boundary
+                {"t": 400, "p": "0.56"},
+                {"t": 500, "p": "bad"},
+            ]
+        }
+        self.assertEqual(bot.parse_price_history(raw, maxlen=2), [0.55, 0.56])
+
+        # Small edge (0.020) does NOT clear 2 * 0.05 * 0.50 * 0.50 + spread + 0.010 (~0.045).
+        small_dip = [0.52] * 11 + [0.50]
+        small_q = bot.BookQuote(0.495, 0.505, touch_ask_usd=1_000.0, near_bid_usd=2_000.0)
+        self.assertIsNone(
+            bot.compute_order_plan(
+                symbol="MR_YES.POLYMARKET",
+                closes=small_dip,
+                equity=10_000.0,
+                quote=small_q,
+                now=10_000.0,
+            )
+        )
+
+    def test_pick_contracts_allows_both_sides_with_venue_metadata(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 12.0 * 3600.0
+        state = bot.BotState(base_url="https://api.predicted.gg", api_key="k", commit8="abcdef12", symbols=[])
+        inst_page = {
+            "items": [
+                {
+                    "symbol": "RACE_WIN_NO.POLYMARKET",
+                    "venue": "POLYMARKET",
+                    "tradable": True,
+                    "close_only": False,
+                    "event_id": "evt_rw",
+                    "price_increment": "0.01",
+                    "qty_increment": "0.01",
+                    "min_qty": "5",
+                },
+                {
+                    "symbol": "OTHER_VENUE_YES.KALSHI",
+                    "venue": "KALSHI",
+                    "tradable": True,
+                    "close_only": False,
+                },
+            ],
+            "has_more": False,
+        }
+        fake_contract = bot.Contract("RACE_WIN_NO.POLYMARKET", "tok_rw", 20_000.0, now + 6.0 * 3600.0)
+        fake_books = {
+            "tok_rw": bot.BookQuote(
+                0.976,
+                0.980,
+                bids=((0.976, 1500.0),),
+                asks=((0.980, 1200.0),),
+                touch_ask_usd=1_176.0,
+                near_bid_usd=1_464.0,
+            )
+        }
+        with patch.object(bot, "api_json", return_value=inst_page), patch.object(
+            bot, "find_contracts", return_value={"RACE_WIN_NO.POLYMARKET": fake_contract}
+        ), patch.object(bot, "fetch_books", return_value=fake_books), patch.object(
+            bot, "select_carry_contracts", return_value=[fake_contract]
+        ):
+            picks = bot.pick_contracts(state)
+        self.assertEqual(picks, ["RACE_WIN_NO.POLYMARKET"])
+        self.assertEqual(state.instrument_meta["RACE_WIN_NO.POLYMARKET"]["event_id"], "evt_rw")
+        self.assertEqual(state.instrument_meta["RACE_WIN_NO.POLYMARKET"]["min_qty"], 5.0)
+        self.assertIn("RACE_WIN_NO.POLYMARKET", state.carry_symbols)
+
+    def test_once_cli_flag_runs_single_cycle(self) -> None:
+        env = {**os.environ, "CT_API_KEY": "k", "RACE_COMMIT8": "abcdef12"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            with patch.dict(os.environ, env, clear=False), patch.object(bot, "run_step") as mock_step:
+                rc = bot.main(["--once", "--state-file", str(state_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_step.call_count, 1)
+
+    def test_carry_event_diversification_and_depth_cap_reason(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 12.0 * 3600.0
+        contracts = [
+            bot.Contract("BRACKET_1_NO.POLYMARKET", "t1", 50_000.0, now + 6.0 * 3600.0),
+            bot.Contract("BRACKET_2_NO.POLYMARKET", "t2", 49_000.0, now + 6.0 * 3600.0),
+            bot.Contract("BRACKET_3_NO.POLYMARKET", "t3", 48_000.0, now + 6.0 * 3600.0),
+            bot.Contract("UNCORR_NO.POLYMARKET", "t4", 30_000.0, now + 6.0 * 3600.0),
+        ]
+        q_high = bot.BookQuote(0.976, 0.980, touch_ask_usd=2_000.0, near_bid_usd=4_000.0)
+        q_low = bot.BookQuote(0.980, 0.984, touch_ask_usd=1_000.0, near_bid_usd=2_000.0)
+        books = {"t1": q_high, "t2": q_high, "t3": q_high, "t4": q_low}
+        ev_map = {
+            "BRACKET_1_NO.POLYMARKET": "evt_fed",
+            "BRACKET_2_NO.POLYMARKET": "evt_fed",
+            "BRACKET_3_NO.POLYMARKET": "evt_fed",
+            "UNCORR_NO.POLYMARKET": "evt_cpi",
+        }
+        picked = bot.select_carry_contracts(contracts, books, now=now, event_id_by_symbol=ev_map, max_per_event=2)
+        self.assertEqual(
+            [c.symbol for c in picked],
+            ["BRACKET_1_NO.POLYMARKET", "BRACKET_2_NO.POLYMARKET", "UNCORR_NO.POLYMARKET"],
+        )
+
+        # On a $20k account, min_trade_usd = $240 > 0.40 * $450 ($180) -> explicit depth_cap reason.
+        shallow = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 2000.0),),
+            asks=((0.980, 460.0),),
+            touch_ask_usd=450.0,
+            near_bid_usd=1_952.0,
+        )
+        plan, reason = bot.evaluate_carry_order_plan(
+            symbol="SHALLOW_NO.POLYMARKET",
+            equity=20_000.0,
+            quote=shallow,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNone(plan)
+        self.assertEqual(reason, "depth_cap")
+
+    def test_find_contracts_queries_all_gamma_slices_and_maps_both_sides(self) -> None:
+        seen_urls: list[str] = []
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        target_sym = bot.contract_symbol("my-market", "NO", "tok_no_99")
+
+        def fake_fetch(url: str) -> list[dict[str, object]]:
+            seen_urls.append(url)
+            # First query returns < 100 items, yet lookup must keep scanning remaining queries.
+            if "offset=200" in url:
+                return [
+                    {
+                        "slug": "my-market",
+                        "clobTokenIds": '["tok_yes_99", "tok_no_99"]',
+                        "endDate": bot.CARRY_MAX_END_ISO,
+                        "volume24hr": "12345",
+                    }
+                ]
+            return []
+
+        with patch.object(bot, "fetch_json", side_effect=fake_fetch):
+            found = bot.find_contracts([target_sym], now=now)
+        self.assertEqual(len(seen_urls), 5)
+        self.assertTrue(any("order=liquidityNum" in u and "end_date_max=2027-01-02T23:00:00Z" in u for u in seen_urls))
+        self.assertIn(target_sym, found)
+        self.assertEqual(found[target_sym].token, "tok_no_99")
+        self.assertAlmostEqual(found[target_sym].volume, 12_345.0, places=6)
+
+    def test_fetch_books_populates_sorted_l2_touch_and_near_bid_usd(self) -> None:
+        docs = [
+            {
+                "asset_id": "tok_l2",
+                "bids": [
+                    {"price": "0.970", "size": "500"},
+                    {"price": "0.976", "size": "1000"},
+                    {"price": "0.972", "size": "500"},
+                ],
+                "asks": [
+                    {"price": "0.985", "size": "300"},
+                    {"price": "0.980", "size": "600"},
+                ],
+            }
+        ]
+        with patch.object(bot, "fetch_json", return_value=docs):
+            books = bot.fetch_books(["tok_l2"])
+        q = books["tok_l2"]
+        self.assertEqual([p for p, _ in q.bids], [0.976, 0.972, 0.970])
+        self.assertEqual([p for p, _ in q.asks], [0.980, 0.985])
+        self.assertAlmostEqual(q.touch_ask_usd or 0.0, 0.980 * 600.0, places=6)
+        # Near-bid band is 0.005 below 0.976 -> includes 0.976 and 0.972, excludes 0.970.
+        self.assertAlmostEqual(q.near_bid_usd or 0.0, 0.976 * 1000.0 + 0.972 * 500.0, places=6)
 
 
 class TestSandboxEntrypoint(unittest.TestCase):
@@ -239,7 +572,10 @@ class TestSandboxEntrypoint(unittest.TestCase):
         # Note: bot/main.py reads MAKEFUN_BOT_DIR (default /bot) and MAKEFUN_OUTPUT_DIR (default /output),
         # not MAKEFUN_INPUT_DIR.
         entrypoint = BOT_ROOT / "main.py"
-        payload = b'{"handle":"demo-bot","order":{"id":"ord_1"},"receipt":{"signature":"sig"}}\n'
+        payload = (
+            b'{"handle":"demo-bot","order":{"id":"ord_1","client_order_id":"mf1:'
+            b'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"receipt":{"signature":"sig"}}\n'
+        )
         with tempfile.TemporaryDirectory() as tmp:
             bot_dir = Path(tmp) / "bot_in"
             out_dir = Path(tmp) / "out"
