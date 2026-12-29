@@ -120,6 +120,7 @@ class TestSelectionAndSizing(unittest.TestCase):
             spread=0.01,
             max_pos_frac=0.25,  # caller tries 25%; bot still enforces HARD_MAX_POS_FRAC < 0.10
             now=1_000_000.0,
+            allow_mr_entries=True,
         )
         self.assertIsNotNone(plan)
         assert plan is not None
@@ -144,6 +145,7 @@ class TestSelectionAndSizing(unittest.TestCase):
             total_exposure=6_000.0,
             spread=0.01,
             now=1_000_000.0,
+            allow_mr_entries=True,
         )
         self.assertIsNotNone(cash_capped)
         assert cash_capped is not None
@@ -231,8 +233,14 @@ class TestSelectionAndSizing(unittest.TestCase):
         self.assertTrue(doc["vwap_guard_blocked"])
         self.assertTrue(doc["bind_order_protected"])
         self.assertTrue(doc["stale_limit_detected"])
-        self.assertEqual(doc["version"], "v3")
-        self.assertEqual(doc["max_total_exposure_frac"], 0.95)
+        self.assertEqual(doc["version"], "v3.1")
+        self.assertEqual(doc["max_total_exposure_frac"], 0.985)
+        self.assertEqual(doc["passive_only_exposure_frac"], 0.94)
+        self.assertFalse(doc["mr_new_entries_enabled"])
+        self.assertTrue(doc["mr_blocked_by_default"])
+        self.assertEqual(doc["passive_only_high_exp_type"], "limit")
+        self.assertEqual(doc["passive_only_high_exp_price"], "0.978")
+        self.assertEqual(doc["passive_only_high_exp_reason"], "certainty_carry_passive_only")
         self.assertEqual(doc["default_max_pos_frac"], 0.092)
         self.assertEqual(doc["max_event_exposure_frac"], 0.19)
         self.assertEqual(doc["carry_max_end_iso"], "2027-01-02T22:45:00Z")
@@ -241,7 +249,7 @@ class TestSelectionAndSizing(unittest.TestCase):
         self.assertEqual(doc["tagged_share"], 1.0)
         self.assertLess(doc["max_pos_frac_cap"], 0.10)
         self.assertGreater(doc["sample_mppm_gamma10_smooth"], doc["sample_mppm_gamma10_noisy"])
-        self.assertGreaterEqual(len(doc["planned_orders"]), 3)
+        self.assertGreaterEqual(len(doc["planned_orders"]), 2)
         self.assertTrue(any(o["type"] == "market" and o["symbol"] == "TIGHT_CARRY_NO.POLYMARKET" for o in doc["planned_orders"]))
         self.assertTrue(
             any(
@@ -253,7 +261,7 @@ class TestSelectionAndSizing(unittest.TestCase):
                 for o in doc["planned_orders"]
             )
         )
-        self.assertTrue(any(o["symbol"].endswith("_YES.POLYMARKET") for o in doc["planned_orders"]))
+        self.assertFalse(any(o["symbol"] == "FED_CUT_MAR_YES.POLYMARKET" for o in doc["planned_orders"]))
         allowed_keys = {
             "client_order_id",
             "symbol",
@@ -713,6 +721,7 @@ class TestV2DualEngine(unittest.TestCase):
             symbols=["MR_A_YES.POLYMARKET"],
             picks=["MR_A_YES.POLYMARKET"],
             tokens={"MR_A_YES.POLYMARKET": "tok_mr"},
+            enable_mr_new_entries=True,
         )
         mr_book = {"MR_A_YES.POLYMARKET": bot.BookQuote(0.495, 0.505, touch_ask_usd=1_000.0, near_bid_usd=2_000.0)}
 
@@ -977,7 +986,9 @@ class _FakeStatusHTTPResponse(_FakeHTTPResponse):
 
 class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
     def test_v3_capacity_and_rollover_constants(self) -> None:
-        self.assertEqual(bot.MAX_TOTAL_EXPOSURE_FRAC, 0.95)
+        self.assertEqual(bot.MAX_TOTAL_EXPOSURE_FRAC, 0.985)
+        self.assertEqual(bot.CARRY_PASSIVE_ONLY_EXPOSURE_FRAC, 0.94)
+        self.assertFalse(bot.ENABLE_MR_NEW_ENTRIES)
         self.assertEqual(bot.DEFAULT_MAX_POS_FRAC, 0.092)
         self.assertEqual(bot.MAX_EVENT_EXPOSURE_FRAC, 0.19)
         self.assertEqual(bot.CARRY_MAX_PICKS_PER_EVENT, 3)
@@ -1593,6 +1604,169 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
         self.assertEqual(bot.compute_passive_limit_price(0.92, 0.94, 0.01), 0.93)
         self.assertEqual(bot.compute_passive_limit_price(0.936, 0.938, 0.001), 0.937)
         self.assertEqual(bot.compute_passive_limit_price(0.95, 0.96, 0.01), 0.95)
+        self.assertEqual(bot.compute_passive_limit_price(0.92, 0.94, 0.01, passive_at_bid=True), 0.92)
+        self.assertEqual(bot.compute_passive_limit_price(0.976, 0.980, 0.001, passive_at_bid=True), 0.976)
+        self.assertEqual(bot.compute_passive_limit_price(0.976, 0.980, 0.01, passive_at_bid=True), 0.97)
+        self.assertIsNone(bot.compute_passive_limit_price(0.005, 0.020, 0.01, passive_at_bid=True))
+
+    def test_mr_new_entries_disabled_by_default_blocks_all_mr_buys(self) -> None:
+        # Even with $101,235 cash and 0 carry contracts, Engine 2 places ZERO new buys.
+        equity = 101_235.0
+        deep_dip = [0.60, 0.602, 0.598, 0.601, 0.599, 0.60, 0.601, 0.599, 0.60, 0.601, 0.60, 0.51]
+        mr_q = bot.BookQuote(
+            0.505,
+            0.515,
+            bids=((0.505, 10_000.0),),
+            asks=((0.515, 10_000.0),),
+            touch_ask_usd=5_150.0,
+            near_bid_usd=5_050.0,
+        )
+        self.assertFalse(bot.ENABLE_MR_NEW_ENTRIES)
+        self.assertIsNone(
+            bot.compute_order_plan(
+                symbol="MR_LONG_YES.POLYMARKET",
+                closes=deep_dip,
+                equity=equity,
+                available_cash=equity,
+                total_exposure=0.0,
+                quote=mr_q,
+                now=1_000_000.0,
+            )
+        )
+        # Existing MR position stop-loss / exit safety remains active.
+        stop_plan = bot.compute_order_plan(
+            symbol="MR_LONG_YES.POLYMARKET",
+            closes=[0.55, 0.40],
+            equity=equity,
+            position=bot.PositionInfo(qty=500.0, qty_text="500", avg_entry_price=0.55),
+            quote=bot.BookQuote(0.40, 0.41),
+            now=1_000_000.0,
+        )
+        self.assertIsNotNone(stop_plan)
+        assert stop_plan is not None
+        self.assertEqual(stop_plan.side, "sell")
+
+        # Full run_step with $101,235 cash and 0 carry contracts submits ZERO orders.
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["MR_LONG_YES.POLYMARKET"],
+            picks=["MR_LONG_YES.POLYMARKET"],
+            tokens={"MR_LONG_YES.POLYMARKET": "tok_mr"},
+        )
+        state.history["MR_LONG_YES.POLYMARKET"] = bot.deque(deep_dip[:-1], maxlen=bot.HISTORY_MAXLEN)
+        state.priced_at["MR_LONG_YES.POLYMARKET"] = 1_000_000.0
+        posted: list[dict[str, object]] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": str(equity), "cash": str(equity)}
+            if path == "/v1/positions":
+                return {"items": []}
+            if path.startswith("/v1/orders?status=open"):
+                return {"items": []}
+            if path == "/v1/orders" and isinstance(payload, dict):
+                posted.append(payload)
+                return {"order": {"id": "unexpected", "status": "accepted"}, "receipt": {"order_id": "unexpected"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with patch.object(bot, "api_json", side_effect=fake_api), patch.object(
+            bot, "fetch_public_books", return_value={"MR_LONG_YES.POLYMARKET": mr_q}
+        ), patch.object(bot.time, "time", return_value=1_000_010.0):
+            bot.run_step(state)
+        self.assertEqual(posted, [])
+
+    def test_high_exposure_passive_only_at_best_bid_intra_cycle(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        equity = 100_000.0
+        tight_q = bot.BookQuote(
+            0.978,
+            0.980,
+            bids=((0.978, 10_000.0), (0.977, 10_000.0)),
+            asks=((0.980, 10_000.0),),
+            near_bid_usd=19_550.0,
+            near_ask_usd=9_800.0,
+        )
+        # Missing quote above 0.94 skips safely (never emits market order).
+        no_q_plan, no_q_reason = bot.evaluate_carry_order_plan(
+            symbol="NOQ_NO.POLYMARKET",
+            equity=equity,
+            quote=None,
+            price=0.979,
+            ends_at=ends_at,
+            available_cash=5_000.0,
+            total_exposure=94_500.0,
+            now=now,
+        )
+        self.assertIsNone(no_q_plan)
+        self.assertEqual(no_q_reason, "passive_only_no_bid")
+
+        # Crossed/invalid book above 0.94 skips safely.
+        crossed_plan, crossed_reason = bot.evaluate_carry_order_plan(
+            symbol="X_NO.POLYMARKET",
+            equity=equity,
+            quote=bot.BookQuote(0.981, 0.980),
+            ends_at=ends_at,
+            available_cash=5_000.0,
+            total_exposure=94_500.0,
+            now=now,
+        )
+        self.assertIsNone(crossed_plan)
+        self.assertEqual(crossed_reason, "invalid_quote")
+
+        # Intra-cycle cumulative exposure: starts at 91.0% (market allowed for order 1: +4.6% -> 95.6%),
+        # so order 2 in the SAME cycle crosses >= 94% and MUST post passive limit strictly at best_bid=0.978.
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["FIRST_NO.POLYMARKET", "SECOND_NO.POLYMARKET"],
+            picks=["FIRST_NO.POLYMARKET", "SECOND_NO.POLYMARKET"],
+            carry_symbols={"FIRST_NO.POLYMARKET", "SECOND_NO.POLYMARKET"},
+            ends_at_by_symbol={"FIRST_NO.POLYMARKET": ends_at, "SECOND_NO.POLYMARKET": ends_at},
+            instrument_meta={
+                "FIRST_NO.POLYMARKET": {"event_id": "e1", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+                "SECOND_NO.POLYMARKET": {"event_id": "e2", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+            },
+        )
+        posted: list[dict[str, object]] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": str(equity), "cash": "9000"}
+            if path == "/v1/positions":
+                return {"items": [{"symbol": "HELD_NO.POLYMARKET", "qty": "92857", "avg_cost": "0.97", "mark_price": "0.98"}]}
+            if path.startswith("/v1/orders?status=open"):
+                return {"items": []}
+            if path == "/v1/orders" and isinstance(payload, dict):
+                posted.append(payload)
+                return {"order": {"id": f"o_{len(posted)}", "status": "accepted"}, "receipt": {"order_id": f"o_{len(posted)}"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        books = {"FIRST_NO.POLYMARKET": tight_q, "SECOND_NO.POLYMARKET": tight_q}
+        with patch.object(bot, "api_json", side_effect=fake_api), patch.object(
+            bot, "fetch_public_books", return_value=books
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state)
+
+        self.assertEqual(len(posted), 2)
+        # First order at 91.0% exposure (< 94%) can cross tight 0.002 spread via market.
+        self.assertEqual(posted[0]["symbol"], "FIRST_NO.POLYMARKET")
+        self.assertEqual(posted[0]["type"], "market")
+        # Second order sees cumulative exposure 95.6% (>= 94%) -> strictly passive limit at best_bid=0.978 (< ask 0.980).
+        self.assertEqual(posted[1]["symbol"], "SECOND_NO.POLYMARKET")
+        self.assertEqual(posted[1]["type"], "limit")
+        self.assertEqual(posted[1]["limit_price"], "0.978")
+        self.assertLess(float(posted[1]["limit_price"]), 0.980)
+        self.assertNotIn("notional", posted[1])
+
+    def test_sighup_handler_installs_cleanly(self) -> None:
+        if hasattr(bot.signal, "SIGHUP"):
+            with patch.object(bot.signal, "signal") as mock_sig:
+                bot.install_signal_handlers()
+            mock_sig.assert_called_once_with(bot.signal.SIGHUP, bot.signal.SIG_IGN)
 
 
 if __name__ == "__main__":

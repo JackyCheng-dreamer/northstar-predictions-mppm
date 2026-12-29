@@ -61,6 +61,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import statistics
 import sys
 import time
@@ -94,7 +95,9 @@ HARD_MAX_POS_FRAC = 0.095
 DEFAULT_MAX_POS_FRAC = 0.092
 MAX_EVENT_EXPOSURE_FRAC = 0.19
 PICKS = 22
-MAX_TOTAL_EXPOSURE_FRAC = 0.95
+MAX_TOTAL_EXPOSURE_FRAC = 0.985
+CARRY_PASSIVE_ONLY_EXPOSURE_FRAC = 0.94
+ENABLE_MR_NEW_ENTRIES = os.environ.get("ENABLE_MR_NEW_ENTRIES", "0").strip().lower() in ("1", "true", "yes")
 MIN_TRADE_FRAC = 0.012
 KELLY_FRACTION = 0.25
 TARGET_POS_VOL = 0.004
@@ -628,6 +631,7 @@ class BotState:
     carry_symbols: set[str] = field(default_factory=set)
     history_seeded: set[str] = field(default_factory=set)
     seed_attempted: set[str] = field(default_factory=set)
+    enable_mr_new_entries: bool = field(default_factory=lambda: ENABLE_MR_NEW_ENTRIES)
 
     def next_client_order_id(self) -> str:
         """Advance and atomically persist a strictly monotonic mf1.<commit8>.<n> order tag."""
@@ -945,12 +949,15 @@ def compute_passive_limit_price(
     best_bid: float,
     best_ask: float,
     price_increment: float = DEFAULT_PRICE_INCREMENT,
+    *,
+    passive_at_bid: bool = False,
 ) -> float | None:
     """Compute a strictly non-crossing passive maker buy price aligned to price_increment.
 
     Uses pure Decimal arithmetic so e.g. (0.92, 0.94, 0.01) yields exact 0.93 (never 0.92).
-    Targets min(best_ask - price_inc, best_bid + price_inc), falling back to best_bid when
-    best_bid + price_inc >= best_ask, clamped inside [price_inc, 1 - price_inc].
+    When passive_at_bid=True, strictly targets floor(best_bid, price_inc) without stepping
+    above best_bid. Otherwise targets min(best_ask - price_inc, best_bid + price_inc),
+    falling back to best_bid when best_bid + price_inc >= best_ask.
     """
     if not (math.isfinite(best_bid) and math.isfinite(best_ask) and 0.0 < best_bid < best_ask < 1.0):
         return None
@@ -963,14 +970,18 @@ def compute_passive_limit_price(
         return None
     if d_inc <= 0 or not (Decimal("0") < d_bid < d_ask < Decimal("1")):
         return None
-    if d_bid + d_inc >= d_ask:
+    if passive_at_bid or d_bid + d_inc >= d_ask:
         raw = d_bid
     else:
         raw = min(d_ask - d_inc, d_bid + d_inc)
-    clamped = min(Decimal("1") - d_inc, max(d_inc, raw))
+    if raw < d_inc:
+        return None
+    clamped = min(Decimal("1") - d_inc, raw)
     steps = (clamped / d_inc).to_integral_value(rounding=ROUND_FLOOR)
     d_aligned = steps * d_inc
     if not (Decimal("0") < d_aligned < d_ask and d_aligned < Decimal("1")):
+        return None
+    if passive_at_bid and d_aligned > d_bid:
         return None
     return float(d_aligned)
 
@@ -1134,7 +1145,11 @@ def evaluate_carry_order_plan(
         return None, "below_min_trade"
 
     # Decide taker (market) vs passive maker (limit) execution.
-    can_take = quote is None or spread <= CARRY_TAKER_MAX_SPREAD + 1e-12
+    exposure_frac = (total_exposure / equity) if equity > 0.0 else 1.0
+    passive_only = exposure_frac >= CARRY_PASSIVE_ONLY_EXPOSURE_FRAC - 1e-12
+    if passive_only and quote is None:
+        return None, "passive_only_no_bid"
+    can_take = (not passive_only) and (quote is None or spread <= CARRY_TAKER_MAX_SPREAD + 1e-12)
     exec_ask = best_ask
     exec_net_yield = net_yield
     taker_drag: float | None = None
@@ -1182,12 +1197,12 @@ def evaluate_carry_order_plan(
                 "certainty_carry_entry",
             )
 
-    # Passive maker limit buy near best_bid (strictly non-crossing, aligned to increments).
+    # Passive maker limit buy near best_bid (strictly at best_bid when exposure >= 94%).
     p_inc = price_increment if (math.isfinite(price_increment) and price_increment > 0.0) else DEFAULT_PRICE_INCREMENT
     q_inc = qty_increment if (math.isfinite(qty_increment) and qty_increment > 0.0) else DEFAULT_QTY_INCREMENT
-    limit_px = compute_passive_limit_price(best_bid, best_ask, p_inc)
+    limit_px = compute_passive_limit_price(best_bid, best_ask, p_inc, passive_at_bid=passive_only)
     if limit_px is None:
-        return None, taker_fail_reason or "invalid_limit_price"
+        return None, ("passive_only_invalid_bid" if passive_only else (taker_fail_reason or "invalid_limit_price"))
     limit_yield = compute_carry_net_yield(limit_px)
     if not math.isfinite(limit_yield) or limit_yield < CARRY_MIN_NET_YIELD:
         return None, f"limit_yield_{limit_yield * 10000:.0f}bps"
@@ -1213,6 +1228,7 @@ def evaluate_carry_order_plan(
             drag_bps = (limit_px - vwap) / limit_px * 10000.0
             return None, f"mark_drag_{drag_bps:.0f}bps"
 
+    limit_reason = "certainty_carry_passive_only" if passive_only else "certainty_carry_maker"
     return (
         OrderPlan(
             symbol=norm_symbol,
@@ -1228,11 +1244,11 @@ def evaluate_carry_order_plan(
             fair_value=1.0,
             edge=limit_yield,
             volatility=MIN_VOL_FLOOR,
-            reason="certainty_carry_maker",
+            reason=limit_reason,
             client_order_id=client_order_id,
             limit_price=limit_price_str,
         ),
-        "certainty_carry_maker",
+        limit_reason,
     )
 
 
@@ -1272,6 +1288,7 @@ def compute_order_plan(
     max_event_exposure_frac: float = MAX_EVENT_EXPOSURE_FRAC,
     held_stems: Mapping[str, str] | None = None,
     min_qty: float = 0.0,
+    allow_mr_entries: bool | None = None,
 ) -> OrderPlan | None:
     """Compute a single cash-only prediction-market order plan (Engine 1 carry or Engine 2 MR).
 
@@ -1434,6 +1451,9 @@ def compute_order_plan(
     delta_notional = target_notional - current_value
 
     if delta_notional > 0.0:
+        effective_allow_mr = ENABLE_MR_NEW_ENTRIES if allow_mr_entries is None else allow_mr_entries
+        if not effective_allow_mr:
+            return None
         mr_min_trade_frac = MIN_TRADE_FRAC if min_trade_frac is None else min_trade_frac
         cash_limit = max(0.0, equity - total_exposure) if available_cash is None else max(0.0, available_cash)
         portfolio_room = max(0.0, equity * max_total_exposure_frac - total_exposure)
@@ -1917,7 +1937,7 @@ def pick_contracts(state: BotState) -> list[str]:
             min_volume=state.min_volume,
             min_liquidity=state.min_liquidity,
         )
-        if mr_slots > 0
+        if (mr_slots > 0 and state.enable_mr_new_entries)
         else []
     )
     picks = [*carry_picks, *mr_picks]
@@ -2535,6 +2555,7 @@ def run_step(state: BotState) -> None:
             buf.clear()
         if (
             not carry_mode
+            and (state.enable_mr_new_entries or pos.qty > 0.0)
             and len(buf) < MIN_WARMUP
             and symbol in state.tokens
             and public_books is not None
@@ -2607,6 +2628,7 @@ def run_step(state: BotState) -> None:
                     event_exposure=ev_exp,
                     held_stems=held_stems,
                     min_qty=min_qty,
+                    allow_mr_entries=state.enable_mr_new_entries,
                 )
         except ValueError as exc:
             ts = datetime.now(timezone.utc).isoformat()
@@ -2868,6 +2890,21 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
         orders.append(mr_buy_plan.to_payload(format_client_order_id(commit8, seq)))
         seq += 1
 
+    # At exposure >= 0.94, even tight 0.002-spread carry MUST post passive limit at best_bid.
+    passive_high_exp_plan, passive_high_exp_reason = evaluate_carry_order_plan(
+        symbol="TIGHT_CARRY_NO.POLYMARKET",
+        equity=equity,
+        available_cash=450.0,
+        total_exposure=9450.0,
+        ends_at=now + 8.0 * 3600.0,
+        quote=sample_books["tok_tight_no"],
+        event_id="evt_tight_hi",
+        min_qty=5.0,
+        price_increment=0.001,
+        qty_increment=0.01,
+        now=now,
+    )
+
     # Check OpenAPI avg_cost parsing.
     parsed_pos = parse_positions(
         {
@@ -2949,13 +2986,19 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     noisy_mppm = compute_mppm_gamma10([0.08, -0.07, 0.09, -0.06, 0.07, -0.08, 0.06, -0.06])
     return {
         "mode": "dry-run",
-        "version": "v3",
+        "version": "v3.1",
         "carry_max_end_iso": CARRY_MAX_END_ISO,
+        "mr_new_entries_enabled": ENABLE_MR_NEW_ENTRIES,
+        "mr_blocked_by_default": mr_buy_plan is None,
         "carry_picked_symbols": [c.symbol for c in carry_picked],
         "picked_symbols": [c.symbol for c in picked],
         "planned_orders": orders,
         "tagged_share": 1.0 if orders else 0.0,
         "max_total_exposure_frac": MAX_TOTAL_EXPOSURE_FRAC,
+        "passive_only_exposure_frac": CARRY_PASSIVE_ONLY_EXPOSURE_FRAC,
+        "passive_only_high_exp_type": passive_high_exp_plan.order_type if passive_high_exp_plan else None,
+        "passive_only_high_exp_price": passive_high_exp_plan.limit_price if passive_high_exp_plan else None,
+        "passive_only_high_exp_reason": passive_high_exp_reason,
         "max_pos_frac_cap": HARD_MAX_POS_FRAC,
         "default_max_pos_frac": DEFAULT_MAX_POS_FRAC,
         "max_event_exposure_frac": MAX_EVENT_EXPOSURE_FRAC,
@@ -2971,7 +3014,14 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     }
 
 
+def install_signal_handlers() -> None:
+    """Ignore SIGHUP so detached live daemons survive terminal/SSH hang-ups."""
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
 def main(argv: list[str] | None = None) -> int:
+    install_signal_handlers()
     parser = argparse.ArgumentParser(description="predicted-predictions-week-01 live prediction market bot")
     parser.add_argument("--dry-run", action="store_true", help="Run offline deterministic strategy check and exit")
     parser.add_argument("--once", action="store_true", help="Run a single live cycle and exit")
@@ -3016,6 +3066,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("REFERENCE_PRICE must be a positive number")
     use_public_prices = not (price_feed_url or os.environ.get("REFERENCE_PRICES", "").strip() or ref_single_raw)
     run_once = args.once or os.environ.get("ONCE", "") == "1"
+    enable_mr_new_entries = os.environ.get("ENABLE_MR_NEW_ENTRIES", "0").strip().lower() in ("1", "true", "yes")
 
     state_file_raw = args.state_file.strip() or os.environ.get("STATE_FILE", "").strip()
     state_file = Path(state_file_raw) if state_file_raw else Path(__file__).resolve().parent / ".bot_state.json"
@@ -3045,11 +3096,13 @@ def main(argv: list[str] | None = None) -> int:
         exit_edge_min=exit_edge_min,
         stop_loss_frac=stop_loss_frac,
         state_file=state_file,
+        enable_mr_new_entries=enable_mr_new_entries,
     )
     print(
         f"Starting predicted-predictions-week-01 bot from {Path(__file__).name} "
         f"(asset_class={ASSET_CLASS}, tif={TIME_IN_FORCE}, max_pos_frac={max_pos_frac:.3f}, "
-        f"symbols={','.join(symbols) or 'picked daily'}, commit8={commit8})"
+        f"max_total_exp={MAX_TOTAL_EXPOSURE_FRAC:.3f}, passive_only_from={CARRY_PASSIVE_ONLY_EXPOSURE_FRAC:.2f}, "
+        f"mr_new_entries={enable_mr_new_entries}, symbols={','.join(symbols) or 'picked daily'}, commit8={commit8})"
     )
 
     while True:
