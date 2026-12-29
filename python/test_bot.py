@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from email.message import Message
 from unittest.mock import patch
@@ -228,16 +229,46 @@ class TestSelectionAndSizing(unittest.TestCase):
         self.assertTrue(doc["out_of_class_refused"])
         self.assertTrue(doc["event_cap_blocked"])
         self.assertTrue(doc["vwap_guard_blocked"])
+        self.assertTrue(doc["bind_order_protected"])
+        self.assertTrue(doc["stale_limit_detected"])
+        self.assertEqual(doc["version"], "v3")
+        self.assertEqual(doc["max_total_exposure_frac"], 0.95)
+        self.assertEqual(doc["default_max_pos_frac"], 0.092)
+        self.assertEqual(doc["max_event_exposure_frac"], 0.19)
+        self.assertEqual(doc["carry_max_end_iso"], "2027-01-02T22:45:00Z")
         self.assertAlmostEqual(doc["parsed_avg_cost"], 0.978, places=6)
-        self.assertEqual(doc["carry_picked_symbols"], ["ELECTION_WIN_NO.POLYMARKET"])
+        self.assertIn("ELECTION_WIN_NO.POLYMARKET", doc["carry_picked_symbols"])
         self.assertEqual(doc["tagged_share"], 1.0)
         self.assertLess(doc["max_pos_frac_cap"], 0.10)
         self.assertGreater(doc["sample_mppm_gamma10_smooth"], doc["sample_mppm_gamma10_noisy"])
-        self.assertGreaterEqual(len(doc["planned_orders"]), 2)
-        self.assertTrue(any(o["symbol"].endswith("_NO.POLYMARKET") for o in doc["planned_orders"]))
+        self.assertGreaterEqual(len(doc["planned_orders"]), 3)
+        self.assertTrue(any(o["type"] == "market" and o["symbol"] == "TIGHT_CARRY_NO.POLYMARKET" for o in doc["planned_orders"]))
+        self.assertTrue(
+            any(
+                o["type"] == "limit"
+                and o["symbol"] == "ELECTION_WIN_NO.POLYMARKET"
+                and "limit_price" in o
+                and "qty" in o
+                and "notional" not in o
+                for o in doc["planned_orders"]
+            )
+        )
         self.assertTrue(any(o["symbol"].endswith("_YES.POLYMARKET") for o in doc["planned_orders"]))
+        allowed_keys = {
+            "client_order_id",
+            "symbol",
+            "asset_class",
+            "side",
+            "type",
+            "time_in_force",
+            "limit_price",
+            "qty",
+            "notional",
+        }
         for order in doc["planned_orders"]:
             self.assertEqual(order["asset_class"], "prediction")
+            self.assertTrue(set(order.keys()).issubset(allowed_keys))
+            self.assertEqual(("qty" in order) ^ ("notional" in order), True)
             self.assertRegex(order["client_order_id"], re.compile(r"^mf1\.[0-9a-f]{8}\.[1-9][0-9]*$"))
 
 
@@ -251,10 +282,10 @@ class TestV2DualEngine(unittest.TestCase):
         expected_ny = (0.02 / 0.98) - (0.05 * 0.02)
         self.assertAlmostEqual(bot.compute_carry_net_yield(0.98), expected_ny, places=9)
         self.assertAlmostEqual(bot.compute_carry_net_yield(0.993), (0.007 / 0.993) - (0.05 * 0.007), places=9)
-        # Target fraction interpolates smoothly from 3.5%..8.5% over +25..+75 bps.
+        # Target fraction interpolates smoothly from 3.5%..9.2% over +25..+75 bps.
         self.assertEqual(bot.compute_carry_target_fraction(0.0024), 0.0)
         self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0025), 0.035, places=9)
-        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0075), 0.085, places=9)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0075), 0.092, places=9)
         self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0200, max_pos_frac=0.07), 0.07, places=9)
 
     def test_select_carry_allows_no_and_excludes_post_race_close(self) -> None:
@@ -289,14 +320,14 @@ class TestV2DualEngine(unittest.TestCase):
             near_bid_usd=3_900.0,
             near_ask_usd=1_960.0,
         )
-        # Event exposure already at 12.9% of $10,000 leaves only $10 (< $25 carry min trade).
+        # Event exposure already at 18.9% of $10,000 leaves only $10 (< $25 carry min trade).
         plan, reason = bot.evaluate_carry_order_plan(
             symbol="STRIKE_B_NO.POLYMARKET",
             equity=10_000.0,
             quote=quote,
             ends_at=now + 6.0 * 3600.0,
             event_id="evt_rates",
-            event_exposure=1_290.0,
+            event_exposure=1_890.0,
             now=now,
         )
         self.assertIsNone(plan)
@@ -665,11 +696,14 @@ class TestV2DualEngine(unittest.TestCase):
             equity=100_000.0,
             quote=mini_q,
             ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
             now=now,
         )
         self.assertIsNotNone(mini_plan, msg=f"unexpected skip: {mini_reason}")
         assert mini_plan is not None
-        self.assertAlmostEqual(float(mini_plan.notional or "0"), 252.0, places=2)
+        self.assertEqual(mini_plan.order_type, "limit")
+        self.assertEqual(mini_plan.limit_price, "0.977")
+        self.assertAlmostEqual(mini_plan.delta_notional, 252.0, delta=0.05)
 
     def test_seed_attempted_stops_repeated_http_410_spam(self) -> None:
         state = bot.BotState(
@@ -838,11 +872,16 @@ class TestLiveRaceRegressionGuards(unittest.TestCase):
         picked = bot.select_contracts(contracts, books, now=now)
         self.assertEqual([c.symbol for c in picked], ["GOOD_YES.POLYMARKET"])
 
-    def test_extract_available_cash_buying_power_priority(self) -> None:
-        self.assertEqual(bot.extract_available_cash({"buying_power": "0", "cash": "500"},), 0.0)
-        self.assertEqual(bot.extract_available_cash({"buying_power": "-5.00", "cash": "500"}), 0.0)
-        self.assertEqual(bot.extract_available_cash({"buying_power": "NaN", "cash": "500"}), 0.0)
-        self.assertEqual(bot.extract_available_cash({"cash": "320.25"}), 320.25)
+    def test_extract_available_cash_prefers_cash_with_fee_cushion(self) -> None:
+        self.assertAlmostEqual(
+            bot.extract_available_cash({"buying_power": "48175.81", "cash": "18294.59"}) or 0.0,
+            18294.59 * 0.99,
+            places=6,
+        )
+        self.assertEqual(bot.extract_available_cash({"cash": "0", "buying_power": "500"}), 0.0)
+        self.assertEqual(bot.extract_available_cash({"cash": "-5.00", "buying_power": "500"}), 0.0)
+        self.assertEqual(bot.extract_available_cash({"cash": "NaN", "buying_power": "500"}), 0.0)
+        self.assertAlmostEqual(bot.extract_available_cash({"buying_power": "320.25"}) or 0.0, 320.25 * 0.99, places=6)
         self.assertIsNone(bot.extract_available_cash({}))
 
     def test_atomic_state_persistence_across_restart(self) -> None:
@@ -928,6 +967,632 @@ class TestLiveRaceRegressionGuards(unittest.TestCase):
         with patch.object(bot, "urlopen", return_value=_FakeHTTPResponse(b"not-json")):
             with self.assertRaises(RuntimeError):
                 bot.api_json("https://api.predicted.gg", "k", "/v1/account", sleep_fn=lambda _: None)
+
+
+class _FakeStatusHTTPResponse(_FakeHTTPResponse):
+    def __init__(self, body: bytes, status: int) -> None:
+        super().__init__(body)
+        self.status = status
+
+
+class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
+    def test_v3_capacity_and_rollover_constants(self) -> None:
+        self.assertEqual(bot.MAX_TOTAL_EXPOSURE_FRAC, 0.95)
+        self.assertEqual(bot.DEFAULT_MAX_POS_FRAC, 0.092)
+        self.assertEqual(bot.MAX_EVENT_EXPOSURE_FRAC, 0.19)
+        self.assertEqual(bot.CARRY_MAX_PICKS_PER_EVENT, 3)
+        self.assertEqual(bot.PICKS, 22)
+        self.assertEqual(bot.PICK_REFRESH_SEC, 600.0)
+        self.assertEqual(bot.CARRY_MAX_END_ISO, "2027-01-02T22:45:00Z")
+
+    def test_api_json_delete_200_and_204(self) -> None:
+        seen_methods: list[str] = []
+
+        def fake_200(req: object, timeout: int = 30) -> _FakeStatusHTTPResponse:
+            seen_methods.append(req.get_method())  # type: ignore[attr-defined]
+            return _FakeStatusHTTPResponse(b'{"cancelled":true}', 200)
+
+        def fake_204(req: object, timeout: int = 30) -> _FakeStatusHTTPResponse:
+            seen_methods.append(req.get_method())  # type: ignore[attr-defined]
+            return _FakeStatusHTTPResponse(b"", 204)
+
+        with patch.object(bot, "urlopen", side_effect=fake_200):
+            res200 = bot.api_json("https://api.predicted.gg", "k", "/v1/orders/ord_1", method="DELETE")
+        self.assertTrue(res200["cancelled"])
+
+        with patch.object(bot, "urlopen", side_effect=fake_204):
+            res204 = bot.api_json("https://api.predicted.gg", "k", "/v1/orders/ord_2", method="DELETE")
+        self.assertTrue(res204["ok"])
+        self.assertEqual(res204["status"], 204)
+        self.assertEqual(seen_methods, ["DELETE", "DELETE"])
+
+    def test_stale_limit_cancel_and_absolute_mf1_bind_guard(self) -> None:
+        now = 1_798_600_000.0
+        raw_orders = {
+            "items": [
+                {
+                    "id": "ord_bind_1",
+                    "client_order_id": "mf1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "symbol": "BTC-USD",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "0.0001",
+                    "limit_price": "1",
+                    "created_at": now - 99_999.0,
+                },
+                {
+                    "id": "ord_bind_tag",
+                    "tag": "mf1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "symbol": "CARRY_A_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "500",
+                    "limit_price": "0.800",
+                    "created_at": now - 99_999.0,
+                },
+                {
+                    "id": "ord_old",
+                    "client_order_id": "mf1.deadbeef.10",
+                    "symbol": "CARRY_A_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "500",
+                    "limit_price": "0.975",
+                    "created_at": now - 241.0,
+                },
+                {
+                    "id": "ord_drift",
+                    "client_order_id": "mf1.deadbeef.11",
+                    "symbol": "CARRY_B_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "partially_filled",
+                    "qty": "500",
+                    "filled_qty": "100",
+                    "limit_price": "0.950",
+                    "created_at": now - 20.0,
+                },
+                {
+                    "id": "ord_fresh",
+                    "client_order_id": "mf1.deadbeef.12",
+                    "symbol": "CARRY_C_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "500",
+                    "limit_price": "0.975",
+                    "created_at": now - 60.0,
+                },
+                {
+                    "id": "ord_sell",
+                    "client_order_id": "mf1.deadbeef.13",
+                    "symbol": "CARRY_C_NO.POLYMARKET",
+                    "side": "sell",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "500",
+                    "limit_price": "0.990",
+                    "created_at": now - 900.0,
+                },
+                {
+                    "id": "ord_final",
+                    "client_order_id": "mf1.deadbeef.14",
+                    "symbol": "CARRY_A_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "filled",
+                    "qty": "500",
+                    "limit_price": "0.975",
+                    "created_at": now - 900.0,
+                },
+            ]
+        }
+        parsed = bot.parse_open_orders(raw_orders)
+        self.assertEqual([o.order_id for o in parsed], ["ord_bind_1", "ord_bind_tag", "ord_old", "ord_drift", "ord_fresh", "ord_sell"])
+
+        books = {
+            "CARRY_A_NO.POLYMARKET": bot.BookQuote(0.975, 0.979),
+            "CARRY_B_NO.POLYMARKET": bot.BookQuote(0.970, 0.974),
+            "CARRY_C_NO.POLYMARKET": bot.BookQuote(0.976, 0.980),
+        }
+        state = bot.BotState(base_url="https://api.predicted.gg", api_key="k", commit8="deadbeef", symbols=[])
+        deleted_paths: list[str] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if method == "DELETE":
+                deleted_paths.append(path)
+                return {"ok": True}
+            raise AssertionError(f"unexpected call {method} {path}")
+
+        with patch.object(bot, "api_json", side_effect=fake_api):
+            active, cancelled, cancelled_syms = bot.cancel_stale_open_orders(state, parsed, books, now=now)
+
+        self.assertEqual(cancelled, 2)
+        self.assertEqual(cancelled_syms, {"CARRY_A_NO.POLYMARKET", "CARRY_B_NO.POLYMARKET"})
+        self.assertEqual(deleted_paths, ["/v1/orders/ord_old", "/v1/orders/ord_drift"])
+        self.assertEqual([o.order_id for o in active], ["ord_bind_1", "ord_bind_tag", "ord_fresh", "ord_sell"])
+
+    def test_smart_maker_vs_taker_tick_alignment_and_emergency_market(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 12.0 * 3600.0
+        # 1) Tight spread (0.002) and low drag (<= 45 bps) -> market taker buy.
+        tight_q = bot.BookQuote(
+            0.978,
+            0.980,
+            bids=((0.978, 8000.0),),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=7_824.0,
+            near_ask_usd=7_840.0,
+        )
+        t_plan, _ = bot.evaluate_carry_order_plan(
+            symbol="TIGHT_NO.POLYMARKET",
+            equity=100_000.0,
+            quote=tight_q,
+            ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
+            qty_increment=0.01,
+            now=now,
+        )
+        self.assertIsNotNone(t_plan)
+        assert t_plan is not None
+        self.assertEqual(t_plan.order_type, "market")
+        t_payload = t_plan.to_payload("mf1.deadbeef.1")
+        self.assertIn("notional", t_payload)
+        self.assertNotIn("limit_price", t_payload)
+
+        # 2) Wider spread (0.004 > 0.002) -> passive limit at min(ask - inc, bid + inc) = 0.977.
+        wide_q = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 8000.0),),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=7_808.0,
+            near_ask_usd=7_840.0,
+        )
+        m_plan, _ = bot.evaluate_carry_order_plan(
+            symbol="WIDE_NO.POLYMARKET",
+            equity=100_000.0,
+            quote=wide_q,
+            ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
+            qty_increment=0.01,
+            now=now,
+        )
+        self.assertIsNotNone(m_plan)
+        assert m_plan is not None
+        self.assertEqual(m_plan.order_type, "limit")
+        self.assertEqual(m_plan.limit_price, "0.977")
+        m_payload = m_plan.to_payload("mf1.deadbeef.2")
+        self.assertEqual(
+            set(m_payload.keys()),
+            {"client_order_id", "symbol", "asset_class", "side", "type", "time_in_force", "limit_price", "qty"},
+        )
+        self.assertNotIn("notional", m_payload)
+
+        # 3) 1-tick spread (0.95/0.96, inc=0.01) -> stays passive at best_bid=0.95.
+        self.assertAlmostEqual(bot.compute_passive_limit_price(0.95, 0.96, 0.01) or 0.0, 0.95, places=9)
+        self.assertAlmostEqual(bot.compute_passive_limit_price(0.95, 0.98, 0.01) or 0.0, 0.96, places=9)
+        self.assertIsNone(bot.compute_passive_limit_price(0.005, 0.010, 0.01))
+
+        # 4) Steep book right below touch (> 45 bps taker drag on 0.002 spread) -> falls back to passive limit at best_bid.
+        # near_bid_usd = 200*0.978 + 1800*0.973 = 1947.0 -> capped_buy = 681.45 (~696 shares).
+        # Taker drag vs 0.980 is ~57 bps (> 45 bps); maker drag vs 0.978 is ~37 bps (<= max_drag).
+        steep_q = bot.BookQuote(
+            0.978,
+            0.980,
+            bids=((0.978, 200.0), (0.973, 1800.0)),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=200.0 * 0.978 + 1800.0 * 0.973,
+            near_ask_usd=7_840.0,
+        )
+        fb_plan, fb_reason = bot.evaluate_carry_order_plan(
+            symbol="STEEP_NO.POLYMARKET",
+            equity=50_000.0,
+            quote=steep_q,
+            ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
+            qty_increment=0.01,
+            now=now,
+        )
+        self.assertIsNotNone(fb_plan, msg=f"unexpected skip: {fb_reason}")
+        assert fb_plan is not None
+        self.assertEqual(fb_plan.order_type, "limit")
+        # 2-tick spread (0.978/0.980, inc=0.001) posts passively inside at 0.979 (strictly < ask 0.980).
+        self.assertEqual(fb_plan.limit_price, "0.979")
+        # 1-tick spread (0.978/0.979, inc=0.001) stays passive at best_bid=0.978.
+        self.assertAlmostEqual(bot.compute_passive_limit_price(0.978, 0.979, 0.001) or 0.0, 0.978, places=9)
+
+        # 5) net_yield(limit_price) < 25 bps gate blocks passive limit buy.
+        lowy_q = bot.BookQuote(
+            0.996,
+            0.999,
+            bids=((0.996, 8000.0),),
+            asks=((0.999, 8000.0),),
+            near_bid_usd=7_968.0,
+            near_ask_usd=7_992.0,
+        )
+        self.assertIsNone(bot.evaluate_carry_order_plan(
+            symbol="LOWY_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=lowy_q,
+            ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
+            now=now,
+        )[0])
+        # Specifically test limit_yield_ when best_ask passes (+35 bps at 0.996) -> wait: 0.997 is ~28.6 bps,
+        # 0.9975 is below 25 bps, and 0.998 fails; build a spread where limit_px fails via inc alignment.
+        limit_fail_q = bot.BookQuote(
+            0.996,
+            0.997,
+            bids=((0.996, 8000.0),),
+            asks=((0.997, 8000.0),),
+            near_bid_usd=7_968.0,
+            near_ask_usd=7_976.0,
+        )
+        self.assertAlmostEqual(bot.compute_carry_net_yield(0.997), (0.003 / 0.997) - 0.05 * 0.003, places=6)
+        lf_plan, _ = bot.evaluate_carry_order_plan(
+            symbol="HIGH_ASK_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=limit_fail_q,
+            ends_at=now + 6.0 * 3600.0,
+            price_increment=0.001,
+            now=now,
+        )
+        self.assertIsNotNone(lf_plan)
+
+        # 6) Emergency stop is ALWAYS type="market".
+        stop_plan, stop_reason = bot.evaluate_carry_order_plan(
+            symbol="STOP_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=bot.BookQuote(0.85, 0.87, bids=((0.85, 5000.0),)),
+            position=bot.PositionInfo(qty=500.0, qty_text="500", avg_entry_price=0.97),
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNotNone(stop_plan)
+        assert stop_plan is not None
+        self.assertEqual(stop_reason, "carry_emergency_stop")
+        self.assertEqual(stop_plan.order_type, "market")
+        self.assertEqual(stop_plan.side, "sell")
+
+    def test_open_order_dedup_and_notional_reservation(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["DUP_NO.POLYMARKET", "NEW_NO.POLYMARKET"],
+            picks=["DUP_NO.POLYMARKET", "NEW_NO.POLYMARKET"],
+            carry_symbols={"DUP_NO.POLYMARKET", "NEW_NO.POLYMARKET"},
+            ends_at_by_symbol={"DUP_NO.POLYMARKET": ends_at, "NEW_NO.POLYMARKET": ends_at},
+            instrument_meta={
+                "DUP_NO.POLYMARKET": {"event_id": "evt_shared", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+                "NEW_NO.POLYMARKET": {"event_id": "evt_shared", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+            },
+        )
+        # Open partially-filled buy reserves (2000 - 100) * 0.977 = $1,856.30 of evt_shared's $1,900 cap on $10k.
+        open_orders_doc = {
+            "items": [
+                {
+                    "id": "ord_dup",
+                    "client_order_id": "mf1.deadbeef.50",
+                    "symbol": "DUP_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "partially_filled",
+                    "qty": "2000",
+                    "filled_qty": "100",
+                    "limit_price": "0.977",
+                    "event_id": "evt_shared",
+                    "created_at": now - 30.0,
+                }
+            ]
+        }
+        q = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 8000.0),),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=7_808.0,
+            near_ask_usd=7_840.0,
+        )
+        books = {"DUP_NO.POLYMARKET": q, "NEW_NO.POLYMARKET": q}
+        posted: list[dict[str, object]] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "10000", "cash": "10000", "buying_power": "25000"}
+            if path == "/v1/positions":
+                return {"items": []}
+            if path.startswith("/v1/orders?status=open&limit=500") and payload is None:
+                return open_orders_doc
+            if path == "/v1/orders" and isinstance(payload, dict):
+                posted.append(payload)
+                return {"order": {"id": "new_1", "status": "accepted"}, "receipt": {"order_id": "new_1"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        with patch.object(bot, "api_json", side_effect=fake_api), patch.object(
+            bot, "fetch_public_books", return_value=books
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state)
+        # DUP_NO skipped due to open buy, NEW_NO receives only ~$43.70 remaining event cap (not $460!).
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["symbol"], "NEW_NO.POLYMARKET")
+        self.assertEqual(posted[0]["type"], "limit")
+        notional = float(posted[0]["qty"]) * float(posted[0]["limit_price"])
+        self.assertLessEqual(notional, 44.0)
+        self.assertGreaterEqual(notional, 25.0)
+
+        # Verify notional-fallback reservation helper too.
+        notional_ord = bot.OpenOrder(
+            order_id="n1",
+            client_order_id="mf1.deadbeef.7",
+            symbol="NEW_NO.POLYMARKET",
+            side="buy",
+            order_type="limit",
+            status="open",
+            qty=None,
+            filled_qty=0.0,
+            limit_price=None,
+            notional=321.5,
+        )
+        self.assertAlmostEqual(bot.open_order_remaining_notional(notional_ord), 321.5, places=6)
+
+    def test_fetch_open_orders_status_filter_and_bounded_pagination(self) -> None:
+        state = bot.BotState(base_url="https://api.predicted.gg", api_key="k", commit8="deadbeef", symbols=[])
+        seen_paths: list[str] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            seen_paths.append(path)
+            if "cursor=" not in path:
+                return {
+                    "items": [{"id": "o1", "symbol": "A_NO.POLYMARKET", "side": "buy", "type": "limit", "status": "open", "qty": "10", "limit_price": "0.95"}],
+                    "has_more": True,
+                    "next_cursor": "cur_2",
+                }
+            return {
+                "items": [{"id": "o2", "symbol": "B_NO.POLYMARKET", "side": "buy", "type": "limit", "status": "open", "qty": "20", "limit_price": "0.96"}],
+                "has_more": True,
+                "next_cursor": "cur_2",  # duplicate cursor must stop pagination cleanly
+            }
+
+        with patch.object(bot, "api_json", side_effect=fake_api):
+            orders = bot.fetch_open_orders(state, max_pages=5)
+        self.assertEqual(seen_paths, ["/v1/orders?status=open&limit=500", "/v1/orders?status=open&limit=500&cursor=cur_2"])
+        self.assertEqual([o.order_id for o in orders], ["o1", "o2"])
+
+    def test_order_fields_epochs_qty_zero_and_pending_cancel(self) -> None:
+        now = 1_798_600_000.0
+        doc = {
+            "items": [
+                {
+                    "id": "ord_acc",
+                    "symbol": "A_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "pending_cancel",
+                    "cancel_requested": True,
+                    "qty": "0",
+                    "notional": "450.0",
+                    "limit_price": "0.97",
+                    "accepted_at": int((now - 500) * 1e9),  # ns epoch
+                    "updated_at": int(now * 1e9),
+                },
+                {
+                    "id": "ord_us",
+                    "symbol": "B_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "cancelling",
+                    "qty": "100",
+                    "limit_price": "0.97",
+                    "accepted_at": int((now - 400) * 1e6),  # us epoch
+                },
+                {
+                    "id": "ord_ms",
+                    "symbol": "C_NO.POLYMARKET",
+                    "side": "buy",
+                    "type": "limit",
+                    "status": "open",
+                    "qty": "100",
+                    "limit_price": "0.97",
+                    "accepted_at": int((now - 300) * 1e3),  # ms epoch
+                },
+            ]
+        }
+        parsed = bot.parse_open_orders(doc)
+        self.assertEqual([o.order_id for o in parsed], ["ord_acc", "ord_us", "ord_ms"])
+        self.assertTrue(parsed[0].cancel_requested)
+        self.assertAlmostEqual(parsed[0].created_at, now - 500, delta=0.01)
+        self.assertAlmostEqual(parsed[1].created_at, now - 400, delta=0.01)
+        self.assertAlmostEqual(parsed[2].created_at, now - 300, delta=0.01)
+        # qty="0" becomes None so notional fallback ($450) is reserved instead of $0.
+        self.assertIsNone(parsed[0].qty)
+        self.assertAlmostEqual(bot.open_order_remaining_notional(parsed[0]), 450.0, places=6)
+
+        state = bot.BotState(base_url="https://api.predicted.gg", api_key="k", commit8="deadbeef", symbols=[])
+        deleted: list[str] = []
+
+        def fake_del(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            deleted.append(f"{method} {path}")
+            return {"ok": True}
+
+        with patch.object(bot, "api_json", side_effect=fake_del):
+            active, cancelled, c_syms = bot.cancel_stale_open_orders(state, parsed, {}, now=now)
+        # Only ord_ms triggers DELETE; pending_cancel / cancelling stay active without duplicate DELETE.
+        self.assertEqual(deleted, ["DELETE /v1/orders/ord_ms"])
+        self.assertEqual(cancelled, 1)
+        self.assertEqual(c_syms, {"C_NO.POLYMARKET"})
+        self.assertEqual([o.order_id for o in active], ["ord_acc", "ord_us"])
+
+    def test_cancelled_symbol_no_same_cycle_replace_and_pre_sell_cancel(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["STALE_NO.POLYMARKET", "STOP_NO.POLYMARKET"],
+            picks=["STALE_NO.POLYMARKET", "STOP_NO.POLYMARKET"],
+            carry_symbols={"STALE_NO.POLYMARKET", "STOP_NO.POLYMARKET"},
+            ends_at_by_symbol={"STALE_NO.POLYMARKET": ends_at, "STOP_NO.POLYMARKET": ends_at},
+            instrument_meta={
+                "STALE_NO.POLYMARKET": {"event_id": "e1", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+                "STOP_NO.POLYMARKET": {"event_id": "e2", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0},
+            },
+        )
+        events: list[str] = []
+
+        def fake_api(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "10000", "cash": "10000"}
+            if path == "/v1/positions":
+                return {"items": [{"symbol": "STOP_NO.POLYMARKET", "qty": "100", "avg_cost": "0.97"}]}
+            if path.startswith("/v1/orders?status=open"):
+                return {
+                    "items": [
+                        {
+                            "id": "ord_stale",
+                            "client_order_id": "mf1.deadbeef.1",
+                            "symbol": "STALE_NO.POLYMARKET",
+                            "side": "buy",
+                            "type": "limit",
+                            "status": "open",
+                            "qty": "50",
+                            "limit_price": "0.977",
+                            "accepted_at": now - 300.0,
+                        },
+                        {
+                            "id": "ord_rest_stop",
+                            "client_order_id": "mf1.deadbeef.2",
+                            "symbol": "STOP_NO.POLYMARKET",
+                            "side": "buy",
+                            "type": "limit",
+                            "status": "open",
+                            "qty": "50",
+                            "limit_price": "0.850",
+                            "accepted_at": now - 20.0,
+                        },
+                        {
+                            "id": "ord_bind_stop",
+                            "client_order_id": "mf1:cccccccccccccccccccccccccccccccccccccccc",
+                            "symbol": "STOP_NO.POLYMARKET",
+                            "side": "buy",
+                            "type": "limit",
+                            "status": "open",
+                            "qty": "0.01",
+                            "limit_price": "0.01",
+                            "accepted_at": now - 99_999.0,
+                        },
+                    ]
+                }
+            if method == "DELETE":
+                events.append(f"DELETE {path}")
+                return {"ok": True}
+            if path == "/v1/orders" and isinstance(payload, dict):
+                events.append(f"POST {payload['side']} {payload['type']} {payload['symbol']}")
+                return {"order": {"id": "o_new", "status": "accepted"}, "receipt": {"order_id": "o_new"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        books = {
+            "STALE_NO.POLYMARKET": bot.BookQuote(0.976, 0.980, bids=((0.976, 8000.0),), asks=((0.980, 8000.0),), near_bid_usd=7808.0, near_ask_usd=7840.0),
+            "STOP_NO.POLYMARKET": bot.BookQuote(0.850, 0.860, bids=((0.850, 8000.0),), asks=((0.860, 8000.0),), near_bid_usd=6800.0, near_ask_usd=6880.0),
+        }
+        with patch.object(bot, "api_json", side_effect=fake_api), patch.object(
+            bot, "fetch_public_books", return_value=books
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state)
+
+        # STALE_NO cancelled and NOT replaced in same cycle; STOP_NO cancels ord_rest_stop (never ord_bind_stop) before selling market.
+        self.assertEqual(
+            events,
+            [
+                "DELETE /v1/orders/ord_stale",
+                "DELETE /v1/orders/ord_rest_stop",
+                "POST sell market STOP_NO.POLYMARKET",
+            ],
+        )
+
+    def test_volume_cap_422_one_shot_downsize_and_cooldown(self) -> None:
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        err_msg = 'HTTP 422 /v1/orders: {"error":"rejected","details":{"reason":"volume_cap","max_qty":"200.00"}}'
+        self.assertAlmostEqual(bot.parse_volume_cap_max_qty(err_msg) or 0.0, 200.0, places=6)
+
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["CAP_NO.POLYMARKET"],
+            picks=["CAP_NO.POLYMARKET"],
+            carry_symbols={"CAP_NO.POLYMARKET"},
+            ends_at_by_symbol={"CAP_NO.POLYMARKET": ends_at},
+            instrument_meta={"CAP_NO.POLYMARKET": {"event_id": "e1", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0}},
+            seq=10,
+        )
+        posted: list[dict[str, object]] = []
+
+        def fake_api_retry_ok(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "10000", "cash": "10000"}
+            if path == "/v1/positions":
+                return {"items": []}
+            if path.startswith("/v1/orders?status=open"):
+                return {"items": []}
+            if path == "/v1/orders" and isinstance(payload, dict):
+                posted.append(payload)
+                if len(posted) == 1:
+                    raise RuntimeError(err_msg)
+                return {"order": {"id": "o_ok", "status": "accepted"}, "receipt": {"order_id": "o_ok"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        books = {
+            "CAP_NO.POLYMARKET": bot.BookQuote(0.976, 0.980, bids=((0.976, 8000.0),), asks=((0.980, 8000.0),), near_bid_usd=7808.0, near_ask_usd=7840.0),
+        }
+        with patch.object(bot, "api_json", side_effect=fake_api_retry_ok), patch.object(
+            bot, "fetch_public_books", return_value=books
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state)
+        self.assertEqual(len(posted), 2)
+        self.assertNotEqual(posted[0]["client_order_id"], posted[1]["client_order_id"])
+        self.assertEqual(posted[1]["qty"], "190")  # 0.95 * 200.00
+
+        # Non-volume_cap 422 sets last_trade_at so cooldown blocks hammering every 30s.
+        state2 = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=["REF_NO.POLYMARKET"],
+            picks=["REF_NO.POLYMARKET"],
+            carry_symbols={"REF_NO.POLYMARKET"},
+            ends_at_by_symbol={"REF_NO.POLYMARKET": ends_at},
+            instrument_meta={"REF_NO.POLYMARKET": {"event_id": "e1", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0}},
+            seq=20,
+        )
+
+        def fake_api_422(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "10000", "cash": "10000"}
+            if path == "/v1/positions":
+                return {"items": []}
+            if path.startswith("/v1/orders?status=open"):
+                return {"items": []}
+            raise RuntimeError('HTTP 422 /v1/orders: {"error":"rejected","details":{"reason":"other"}}')
+
+        books2 = {"REF_NO.POLYMARKET": books["CAP_NO.POLYMARKET"]}
+        with patch.object(bot, "api_json", side_effect=fake_api_422), patch.object(
+            bot, "fetch_public_books", return_value=books2
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state2)
+        self.assertEqual(state2.last_trade_at.get("REF_NO.POLYMARKET"), now)
+
+    def test_compute_passive_limit_price_exact_decimal(self) -> None:
+        self.assertEqual(bot.compute_passive_limit_price(0.92, 0.94, 0.01), 0.93)
+        self.assertEqual(bot.compute_passive_limit_price(0.936, 0.938, 0.001), 0.937)
+        self.assertEqual(bot.compute_passive_limit_price(0.95, 0.96, 0.01), 0.95)
 
 
 if __name__ == "__main__":

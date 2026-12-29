@@ -54,7 +54,7 @@ import argparse
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 import hashlib
 import json
 import math
@@ -91,10 +91,10 @@ MPPM_FLOOR = -100.0
 
 # Position sizing & diversification (strictly < 10% per contract, well below 25% hard cap).
 HARD_MAX_POS_FRAC = 0.095
-DEFAULT_MAX_POS_FRAC = 0.085
-MAX_EVENT_EXPOSURE_FRAC = 0.13
-PICKS = 18
-MAX_TOTAL_EXPOSURE_FRAC = 0.82
+DEFAULT_MAX_POS_FRAC = 0.092
+MAX_EVENT_EXPOSURE_FRAC = 0.19
+PICKS = 22
+MAX_TOTAL_EXPOSURE_FRAC = 0.95
 MIN_TRADE_FRAC = 0.012
 KELLY_FRACTION = 0.25
 TARGET_POS_VOL = 0.004
@@ -105,7 +105,7 @@ TAKER_FEE_COEFF = 0.05
 
 # Race window & Engine 1 (Near-Resolution Certainty Carry) constants.
 RACE_END_ISO = "2027-01-02T23:47:00Z"
-CARRY_MAX_END_ISO = "2027-01-02T22:30:00Z"
+CARRY_MAX_END_ISO = "2027-01-02T22:45:00Z"
 CARRY_MAX_END_TS = datetime.fromisoformat(CARRY_MAX_END_ISO.replace("Z", "+00:00")).timestamp()
 GAMMA_NEAR_END_MAX_ISO = "2027-01-02T23:00:00Z"
 CARRY_MIN_HOURS_TO_END = 0.25
@@ -115,20 +115,33 @@ CARRY_MAX_ASK = 0.997
 CARRY_MAX_SPREAD = 0.012
 CARRY_MIN_NEAR_ASK_USD = 300.0
 CARRY_MIN_NEAR_BID_USD = 800.0
-CARRY_MAX_PICKS_PER_EVENT = 2
+CARRY_MAX_PICKS_PER_EVENT = 3
 CARRY_MIN_NET_YIELD = 0.0025
 CARRY_FULL_NET_YIELD = 0.0075
 CARRY_MIN_TARGET_FRAC = 0.035
-CARRY_MAX_TARGET_FRAC = 0.085
-CARRY_SINGLE_ORDER_FRAC = 0.0425
+CARRY_MAX_TARGET_FRAC = 0.092
+CARRY_SINGLE_ORDER_FRAC = 0.046
 CARRY_NEAR_ASK_CAP_FRAC = 0.60
 CARRY_TOUCH_ASK_CAP_FRAC = 0.40
 CARRY_NEAR_BID_CAP_FRAC = 0.35
 CARRY_MIN_TRADE_FRAC = 0.0025
 CARRY_MAX_MARK_DRAG = 0.007  # base 70 bps mark-to-book drag floor (adaptive up to 120 bps)
+CARRY_TAKER_MAX_SPREAD = 0.002
+CARRY_TAKER_MAX_DRAG = 0.0045  # 45 bps instant drag cap for market taker buys
 CARRY_STOP_DROP = 0.065
 CARRY_STOP_CEIL = 0.88
 CARRY_ENTRY_AVG_FLOOR = 0.90
+DEFAULT_PRICE_INCREMENT = 0.01
+DEFAULT_QTY_INCREMENT = 0.01
+STALE_LIMIT_MAX_AGE_SEC = 240.0
+STALE_LIMIT_MAX_BID_DRIFT = 0.015
+PENDING_CANCEL_STATUSES: frozenset[str] = frozenset({"pending_cancel", "canceling", "cancelling"})
+OPEN_ORDER_STATUSES: frozenset[str] = (
+    frozenset({"open", "new", "pending", "accepted", "working", "resting", "live", "partially_filled"})
+    | PENDING_CANCEL_STATUSES
+)
+CASH_FEE_CUSHION = 0.99
+OPEN_ORDERS_MAX_PAGES = 5
 
 # Universe & microstructure filters (Engine 2 — Mean-Reversion).
 PICK_MIN_PRICE = 0.15
@@ -147,7 +160,7 @@ MR_EDGE_BUFFER = 0.010
 # Backup MR contracts picked outside the near-expiry carry window resolve after the race.
 MIN_DAYS_TO_END = 8.0
 DAY_SEC = 86_400
-PICK_REFRESH_SEC = 1800.0
+PICK_REFRESH_SEC = 600.0
 
 # Signal & turnover damping defaults.
 MIN_WARMUP = 12
@@ -252,6 +265,42 @@ def floor_qty(qty: float) -> str:
         return f"{0.0:.{QTY_DECIMALS}f}"
     scale = 10**QTY_DECIMALS
     return f"{math.floor(qty * scale + 1e-9) / scale:.{QTY_DECIMALS}f}"
+
+
+def floor_to_increment(value: float, increment: float) -> float:
+    """Floor a positive float to an exact Decimal multiple of increment."""
+    if not (math.isfinite(value) and math.isfinite(increment)) or value <= 0.0 or increment <= 0.0:
+        return 0.0
+    try:
+        d_val = Decimal(str(value))
+        d_inc = Decimal(str(increment))
+    except InvalidOperation:
+        return 0.0
+    if d_inc <= 0 or d_val <= 0:
+        return 0.0
+    steps = (d_val / d_inc).to_integral_value(rounding=ROUND_FLOOR)
+    return float(steps * d_inc)
+
+
+def format_decimal_step(value: float, increment: float) -> str:
+    """Floor value to increment and format as a plain non-scientific decimal string."""
+    if not (math.isfinite(value) and math.isfinite(increment)) or value <= 0.0 or increment <= 0.0:
+        return "0"
+    try:
+        d_val = Decimal(str(value))
+        d_inc = Decimal(str(increment))
+    except InvalidOperation:
+        return "0"
+    if d_inc <= 0 or d_val <= 0:
+        return "0"
+    steps = (d_val / d_inc).to_integral_value(rounding=ROUND_FLOOR)
+    quant = steps * d_inc
+    if quant <= 0:
+        return "0"
+    plain = format(quant, "f")
+    if "." in plain:
+        plain = plain.rstrip("0").rstrip(".")
+    return plain if DECIMAL_RE.fullmatch(plain) and Decimal(plain) > 0 else "0"
 
 
 def floor_usd(amount: float) -> float:
@@ -466,6 +515,24 @@ class PositionInfo:
 
 
 @dataclass(frozen=True)
+class OpenOrder:
+    order_id: str
+    client_order_id: str
+    symbol: str
+    side: str
+    order_type: str
+    status: str
+    qty: float | None = None
+    filled_qty: float = 0.0
+    limit_price: float | None = None
+    notional: float | None = None
+    created_at: float = 0.0
+    event_id: str | None = None
+    raw_ids: tuple[str, ...] = ()
+    cancel_requested: bool = False
+
+
+@dataclass(frozen=True)
 class Contract:
     symbol: str
     token: str
@@ -490,6 +557,7 @@ class OrderPlan:
     volatility: float
     reason: str
     client_order_id: str | None = None
+    limit_price: str | None = None
 
     def to_payload(self, client_order_id: str | None = None) -> dict[str, Any]:
         cid = client_order_id or self.client_order_id
@@ -505,7 +573,16 @@ class OrderPlan:
             "type": self.order_type,
             "time_in_force": self.time_in_force,
         }
-        if self.side == "buy":
+        if self.order_type == "limit":
+            clean_lp = normalize_decimal_str(self.limit_price)
+            if not DECIMAL_RE.fullmatch(clean_lp) or clean_lp == "0" or float(clean_lp) >= 1.0:
+                raise ValueError(f"limit order requires limit_price strictly in (0, 1) (got {self.limit_price!r})")
+            clean_qty = normalize_decimal_str(self.qty)
+            if not DECIMAL_RE.fullmatch(clean_qty) or clean_qty == "0":
+                raise ValueError(f"limit order requires positive decimal qty (got {self.qty!r})")
+            payload["limit_price"] = clean_lp
+            payload["qty"] = clean_qty
+        elif self.side == "buy":
             clean_notional = normalize_decimal_str(self.notional)
             if not DECIMAL_RE.fullmatch(clean_notional) or clean_notional == "0":
                 raise ValueError(f"buy order requires positive decimal notional (got {self.notional!r})")
@@ -864,6 +941,40 @@ def compute_target_fraction(
     return min(cap, max(0.0, min(crra_frac, vol_budget_frac, binary_kelly_frac)))
 
 
+def compute_passive_limit_price(
+    best_bid: float,
+    best_ask: float,
+    price_increment: float = DEFAULT_PRICE_INCREMENT,
+) -> float | None:
+    """Compute a strictly non-crossing passive maker buy price aligned to price_increment.
+
+    Uses pure Decimal arithmetic so e.g. (0.92, 0.94, 0.01) yields exact 0.93 (never 0.92).
+    Targets min(best_ask - price_inc, best_bid + price_inc), falling back to best_bid when
+    best_bid + price_inc >= best_ask, clamped inside [price_inc, 1 - price_inc].
+    """
+    if not (math.isfinite(best_bid) and math.isfinite(best_ask) and 0.0 < best_bid < best_ask < 1.0):
+        return None
+    inc = price_increment if (math.isfinite(price_increment) and price_increment > 0.0) else DEFAULT_PRICE_INCREMENT
+    try:
+        d_bid = Decimal(str(best_bid))
+        d_ask = Decimal(str(best_ask))
+        d_inc = Decimal(str(inc))
+    except InvalidOperation:
+        return None
+    if d_inc <= 0 or not (Decimal("0") < d_bid < d_ask < Decimal("1")):
+        return None
+    if d_bid + d_inc >= d_ask:
+        raw = d_bid
+    else:
+        raw = min(d_ask - d_inc, d_bid + d_inc)
+    clamped = min(Decimal("1") - d_inc, max(d_inc, raw))
+    steps = (clamped / d_inc).to_integral_value(rounding=ROUND_FLOOR)
+    d_aligned = steps * d_inc
+    if not (Decimal("0") < d_aligned < d_ask and d_aligned < Decimal("1")):
+        return None
+    return float(d_aligned)
+
+
 def evaluate_carry_order_plan(
     *,
     symbol: str,
@@ -876,8 +987,11 @@ def evaluate_carry_order_plan(
     total_exposure: float = 0.0,
     event_id: str | None = None,
     event_exposure: float = 0.0,
+    reserved_pos_notional: float = 0.0,
     held_stems: Mapping[str, str] | None = None,
     min_qty: float = 0.0,
+    price_increment: float = DEFAULT_PRICE_INCREMENT,
+    qty_increment: float = DEFAULT_QTY_INCREMENT,
     last_trade_at: float = 0.0,
     now: float | None = None,
     asset_class: str = ASSET_CLASS,
@@ -889,7 +1003,12 @@ def evaluate_carry_order_plan(
     carry_max_end_ts: float = CARRY_MAX_END_TS,
     client_order_id: str | None = None,
 ) -> tuple[OrderPlan | None, str]:
-    """Evaluate Engine 1 certainty-carry order plan and return (plan, reason_or_skip)."""
+    """Evaluate Engine 1 certainty-carry order plan and return (plan, reason_or_skip).
+
+    Uses market buys when spread <= 0.002 and instant mark-to-book drag <= 45 bps;
+    otherwise posts a strictly non-crossing passive limit buy near best_bid when
+    net_yield(limit_price) >= CARRY_MIN_NET_YIELD. Emergency stops always use market.
+    """
     norm_symbol = symbol.strip()
     if asset_class != ASSET_CLASS or not is_prediction_symbol(norm_symbol):
         raise ValueError(
@@ -916,10 +1035,12 @@ def evaluate_carry_order_plan(
         spread = 0.0
 
     current_value = max(0.0, pos.qty) * mark_price * UNIT_MULTIPLIER
+    reserved_pos = max(0.0, reserved_pos_notional) if math.isfinite(reserved_pos_notional) else 0.0
+    effective_pos_value = current_value + reserved_pos
     entry_px = pos.avg_entry_price
 
     # Hold-to-settlement rule: NO safety_max_price or mean_reversion_exit!
-    # Exit early ONLY on a genuine thesis-break emergency stop.
+    # Exit early ONLY on a genuine thesis-break emergency stop (ALWAYS type="market").
     if math.isfinite(pos.qty) and pos.qty > 0.0:
         if entry_px is not None and math.isfinite(entry_px) and entry_px > 0.0:
             stop_level = min(entry_px - CARRY_STOP_DROP, CARRY_STOP_CEIL)
@@ -981,13 +1102,13 @@ def evaluate_carry_order_plan(
     effective_cap = min(HARD_MAX_POS_FRAC, max(0.0, max_pos_frac))
     target_frac = compute_carry_target_fraction(net_yield, max_pos_frac=effective_cap)
     target_notional = min(equity * target_frac, equity * effective_cap)
-    delta_notional = target_notional - current_value
+    delta_notional = target_notional - effective_pos_value
     if delta_notional <= 0.0:
         return None, "at_target"
 
     cash_limit = max(0.0, equity - total_exposure) if available_cash is None else max(0.0, available_cash)
     portfolio_room = max(0.0, equity * max_total_exposure_frac - total_exposure)
-    per_pos_room = max(0.0, equity * effective_cap - current_value)
+    per_pos_room = max(0.0, equity * effective_cap - effective_pos_value)
     event_room = max(0.0, equity * max_event_exposure_frac - event_exposure) if event_id else per_pos_room
     tranche_cap = equity * CARRY_SINGLE_ORDER_FRAC
     caps = [delta_notional, tranche_cap, event_room, per_pos_room, portfolio_room, cash_limit]
@@ -1012,29 +1133,84 @@ def evaluate_carry_order_plan(
             return None, "delta_below_min"
         return None, "below_min_trade"
 
+    # Decide taker (market) vs passive maker (limit) execution.
+    can_take = quote is None or spread <= CARRY_TAKER_MAX_SPREAD + 1e-12
     exec_ask = best_ask
     exec_net_yield = net_yield
-    if quote is not None and quote.asks:
-        vwap_ask = simulate_buy_vwap(quote.asks, capped_buy)
-        if vwap_ask is None:
-            return None, "insufficient_ask_depth"
-        exec_ask = vwap_ask
-        exec_net_yield = compute_carry_net_yield(exec_ask)
-        if not math.isfinite(exec_net_yield) or exec_net_yield < CARRY_MIN_NET_YIELD:
-            return None, f"exec_yield_{exec_net_yield * 10000:.0f}bps"
+    taker_drag: float | None = None
+    taker_fail_reason: str | None = None
+    if can_take:
+        if quote is not None and quote.asks:
+            vwap_ask = simulate_buy_vwap(quote.asks, capped_buy)
+            if vwap_ask is None:
+                return None, "insufficient_ask_depth"
+            exec_ask = vwap_ask
+            exec_net_yield = compute_carry_net_yield(exec_ask)
+            if not math.isfinite(exec_net_yield) or exec_net_yield < CARRY_MIN_NET_YIELD:
+                return None, f"exec_yield_{exec_net_yield * 10000:.0f}bps"
+        add_qty = capped_buy / exec_ask
+        if math.isfinite(min_qty) and min_qty > 0.0 and add_qty < min_qty:
+            return None, f"below_min_qty_{add_qty:.1f}"
+        if quote is not None and quote.bids:
+            proj_qty = max(0.0, pos.qty) + add_qty
+            vwap = simulate_sell_vwap(quote.bids, proj_qty)
+            if vwap is None:
+                taker_fail_reason = "insufficient_bid_depth"
+            else:
+                taker_drag = (exec_ask - vwap) / exec_ask
+                if taker_drag > CARRY_TAKER_MAX_DRAG + 1e-12:
+                    taker_fail_reason = f"mark_drag_{taker_drag * 10000:.0f}bps"
+        if taker_fail_reason is None:
+            return (
+                OrderPlan(
+                    symbol=norm_symbol,
+                    asset_class=ASSET_CLASS,
+                    side="buy",
+                    order_type="market",
+                    time_in_force=TIME_IN_FORCE,
+                    notional=f"{capped_buy:.2f}",
+                    qty=None,
+                    target_frac=min(effective_cap, (effective_pos_value + capped_buy) / equity),
+                    delta_notional=capped_buy,
+                    price=exec_ask,
+                    fair_value=1.0,
+                    edge=exec_net_yield,
+                    volatility=MIN_VOL_FLOOR,
+                    reason="certainty_carry_entry",
+                    client_order_id=client_order_id,
+                ),
+                "certainty_carry_entry",
+            )
 
-    add_qty = capped_buy / exec_ask
-    if math.isfinite(min_qty) and min_qty > 0.0 and add_qty < min_qty:
-        return None, f"below_min_qty_{add_qty:.1f}"
+    # Passive maker limit buy near best_bid (strictly non-crossing, aligned to increments).
+    p_inc = price_increment if (math.isfinite(price_increment) and price_increment > 0.0) else DEFAULT_PRICE_INCREMENT
+    q_inc = qty_increment if (math.isfinite(qty_increment) and qty_increment > 0.0) else DEFAULT_QTY_INCREMENT
+    limit_px = compute_passive_limit_price(best_bid, best_ask, p_inc)
+    if limit_px is None:
+        return None, taker_fail_reason or "invalid_limit_price"
+    limit_yield = compute_carry_net_yield(limit_px)
+    if not math.isfinite(limit_yield) or limit_yield < CARRY_MIN_NET_YIELD:
+        return None, f"limit_yield_{limit_yield * 10000:.0f}bps"
+
+    limit_qty = floor_to_increment(capped_buy / limit_px, q_inc)
+    limit_qty_str = format_decimal_step(capped_buy / limit_px, q_inc)
+    limit_price_str = format_decimal_step(limit_px, p_inc)
+    if limit_qty <= 0.0 or limit_qty_str == "0" or limit_price_str == "0":
+        return None, "invalid_limit_qty"
+    if math.isfinite(min_qty) and min_qty > 0.0 and limit_qty < min_qty:
+        return None, f"below_min_qty_{limit_qty:.1f}"
+    limit_notional = limit_qty * limit_px
+    if limit_notional < min_trade_usd:
+        return None, "below_min_trade"
 
     if quote is not None and quote.bids:
-        proj_qty = max(0.0, pos.qty) + add_qty
+        proj_qty = max(0.0, pos.qty) + limit_qty
         vwap = simulate_sell_vwap(quote.bids, proj_qty)
         if vwap is None:
             return None, "insufficient_bid_depth"
-        max_drag = min(0.012, max(CARRY_MAX_MARK_DRAG, 0.45 * exec_net_yield))
-        if vwap < exec_ask * (1.0 - max_drag):
-            drag_bps = (exec_ask - vwap) / exec_ask * 10000.0
+        max_drag = min(0.012, max(CARRY_MAX_MARK_DRAG, 0.45 * limit_yield))
+        if vwap < limit_px * (1.0 - max_drag):
+            drag_bps = (limit_px - vwap) / limit_px * 10000.0
             return None, f"mark_drag_{drag_bps:.0f}bps"
 
     return (
@@ -1042,20 +1218,21 @@ def evaluate_carry_order_plan(
             symbol=norm_symbol,
             asset_class=ASSET_CLASS,
             side="buy",
-            order_type="market",
+            order_type="limit",
             time_in_force=TIME_IN_FORCE,
-            notional=f"{capped_buy:.2f}",
-            qty=None,
-            target_frac=min(effective_cap, (current_value + capped_buy) / equity),
-            delta_notional=capped_buy,
-            price=exec_ask,
+            notional=None,
+            qty=limit_qty_str,
+            target_frac=min(effective_cap, (effective_pos_value + limit_notional) / equity),
+            delta_notional=limit_notional,
+            price=limit_px,
             fair_value=1.0,
-            edge=exec_net_yield,
+            edge=limit_yield,
             volatility=MIN_VOL_FLOOR,
-            reason="certainty_carry_entry",
+            reason="certainty_carry_maker",
             client_order_id=client_order_id,
+            limit_price=limit_price_str,
         ),
-        "certainty_carry_entry",
+        "certainty_carry_maker",
     )
 
 
@@ -1340,18 +1517,19 @@ def api_json(
     path: str,
     payload: dict[str, Any] | None = None,
     *,
+    method: str | None = None,
     max_retries: int = HTTP_MAX_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}{path}"
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    method = "GET" if payload is None else "POST"
-    # Retry idempotent GETs on 429/5xx/network errors; retry POST only on 429 (rejected pre-execution).
-    retry_codes = RETRYABLE_HTTP_CODES if method == "GET" else frozenset({429})
+    http_method = method.upper() if method else ("GET" if payload is None else "POST")
+    data = None if (payload is None or http_method in ("GET", "DELETE")) else json.dumps(payload).encode("utf-8")
+    # Retry idempotent GET/DELETE on 429/5xx/network errors; retry POST only on 429.
+    retry_codes = RETRYABLE_HTTP_CODES if http_method in ("GET", "DELETE") else frozenset({429})
     req = Request(
         url,
         data=data,
-        method=method,
+        method=http_method,
         headers={
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
@@ -1363,7 +1541,10 @@ def api_json(
     for attempt in range(attempts):
         try:
             with urlopen(req, timeout=30) as resp:
+                status_code = getattr(resp, "status", None)
                 raw_text = resp.read().decode("utf-8")
+            if status_code == 204 or not raw_text.strip():
+                return {"ok": True, "status": status_code or 204}
             try:
                 parsed = json.loads(raw_text)
             except json.JSONDecodeError as exc:
@@ -1378,7 +1559,7 @@ def api_json(
                 continue
             raise RuntimeError(f"HTTP {exc.code} {path}: {body[:400]}") from exc
         except (URLError, TimeoutError) as exc:
-            if method == "GET" and attempt < attempts - 1:
+            if http_method in ("GET", "DELETE") and attempt < attempts - 1:
                 sleep_fn(_retry_delay_sec(None, attempt))
                 continue
             raise RuntimeError(f"Network error {path}: {exc}") from exc
@@ -1818,8 +1999,8 @@ def _parse_optional_float(raw: Any) -> float | None:
 
 
 def extract_available_cash(account: Mapping[str, Any]) -> float | None:
-    """Return available cash checking buying_power first, clamping negative/non-finite values to 0.0."""
-    for key in ("buying_power", "cash", "available_cash"):
+    """Return cash-only buying capacity checking real cash first with a 0.99 fee cushion."""
+    for key in ("cash", "available_cash", "buying_power"):
         val = account.get(key)
         if val is None or (isinstance(val, str) and not val.strip()):
             continue
@@ -1829,8 +2010,331 @@ def extract_available_cash(account: Mapping[str, Any]) -> float | None:
             return 0.0
         if not math.isfinite(num):
             return 0.0
-        return max(0.0, num)
+        return max(0.0, num * CASH_FEE_CUSHION)
     return None
+
+
+def _safe_nonneg_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num >= 0.0 else None
+
+
+def _scale_epoch(ts: float) -> float:
+    if not math.isfinite(ts) or ts <= 0.0:
+        return 0.0
+    if ts > 1e17:
+        return ts / 1e9
+    if ts > 1e14:
+        return ts / 1e6
+    if ts > 1e11:
+        return ts / 1e3
+    return ts
+
+
+def _parse_order_ts(raw: Any) -> float:
+    if raw is None or isinstance(raw, bool) or raw == "":
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return _scale_epoch(float(raw))
+    text = str(raw).strip()
+    if not text:
+        return 0.0
+    try:
+        num = float(text)
+    except ValueError:
+        return _parse_iso_ts(text)
+    return _scale_epoch(num)
+
+
+def is_bind_order(order: OpenOrder | Mapping[str, Any]) -> bool:
+    """Return True if ANY client order ID / tag / id starts with 'mf1:' (NEVER cancel)."""
+    candidates: list[str] = []
+    if isinstance(order, OpenOrder):
+        candidates.extend([order.client_order_id, order.order_id, *order.raw_ids])
+    else:
+        for key in ("client_order_id", "clientOrderId", "tag", "order_id", "id"):
+            val = order.get(key)
+            if val is not None:
+                candidates.append(str(val))
+    return any(c.strip().lower().startswith("mf1:") for c in candidates if c)
+
+
+def parse_open_orders(doc: Any) -> list[OpenOrder]:
+    """Parse GET /v1/orders response across dict/list shapes, retaining only open orders."""
+    if isinstance(doc, list):
+        raw_items = doc
+    elif isinstance(doc, dict):
+        raw_items = doc.get("items")
+        if not isinstance(raw_items, list):
+            raw_items = doc.get("orders")
+        if not isinstance(raw_items, list):
+            raw_items = doc.get("data")
+        if not isinstance(raw_items, list):
+            raw_items = []
+    else:
+        raw_items = []
+
+    orders: list[OpenOrder] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status and status not in OPEN_ORDER_STATUSES:
+            continue
+        order_id = str(item.get("id") or item.get("order_id") or "").strip()
+        raw_cids: list[str] = []
+        client_order_id = ""
+        for key in ("client_order_id", "clientOrderId", "tag"):
+            val = item.get(key)
+            if val is not None and str(val).strip():
+                text = str(val).strip()
+                raw_cids.append(text)
+                if not client_order_id:
+                    client_order_id = text
+        sym = str(item.get("symbol") or "").strip()
+        side = str(item.get("side") or "").strip().lower()
+        order_type = str(item.get("type") or item.get("order_type") or "").strip().lower()
+        # Use _safe_pos_float so qty="0" falls through to notional reservation instead of $0.
+        qty = _safe_pos_float(
+            item.get("qty") if item.get("qty") is not None else item.get("quantity", item.get("size"))
+        )
+        filled_qty = (
+            _safe_nonneg_float(
+                item.get("filled_qty")
+                if item.get("filled_qty") is not None
+                else item.get("filledQty", item.get("cum_qty"))
+            )
+            or 0.0
+        )
+        limit_px = _safe_pos_float(
+            item.get("limit_price")
+            if item.get("limit_price") is not None
+            else (item.get("price") if item.get("price") is not None else item.get("limitPrice"))
+        )
+        notional = _safe_pos_float(item.get("notional"))
+        created_at = 0.0
+        for key in ("accepted_at", "created_at", "submitted_at", "timestamp", "updated_at"):
+            cand_ts = _parse_order_ts(item.get(key))
+            if cand_ts > 0.0:
+                created_at = cand_ts
+                break
+        ev_raw = item.get("event_id")
+        event_id = str(ev_raw).strip() if ev_raw is not None and str(ev_raw).strip() else None
+        cancel_requested = bool(item.get("cancel_requested", False))
+        orders.append(
+            OpenOrder(
+                order_id=order_id,
+                client_order_id=client_order_id,
+                symbol=sym,
+                side=side,
+                order_type=order_type,
+                status=status or "open",
+                qty=qty,
+                filled_qty=filled_qty,
+                limit_price=limit_px,
+                notional=notional,
+                created_at=created_at,
+                event_id=event_id,
+                raw_ids=tuple(raw_cids),
+                cancel_requested=cancel_requested,
+            )
+        )
+    return orders
+
+
+def fetch_open_orders(state: BotState, *, max_pages: int = OPEN_ORDERS_MAX_PAGES) -> list[OpenOrder]:
+    """Fetch all open orders via GET /v1/orders?status=open&limit=500 with bounded pagination."""
+    orders: list[OpenOrder] = []
+    seen_cursors: set[str] = set()
+    cursor = ""
+    for _ in range(max(1, max_pages)):
+        path = "/v1/orders?status=open&limit=500"
+        if cursor:
+            path = f"{path}&cursor={quote_path(cursor)}"
+        page = api_json(state.base_url, state.api_key, path)
+        orders.extend(parse_open_orders(page))
+        if not isinstance(page, dict) or not page.get("has_more"):
+            break
+        next_cursor = str(page.get("next_cursor") or page.get("cursor") or "").strip()
+        if not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return orders
+
+
+def parse_volume_cap_max_qty(error_text: str) -> float | None:
+    """Extract details.max_qty from an HTTP 422 volume_cap error message, if present."""
+    if "HTTP 422" not in error_text or "volume_cap" not in error_text.lower():
+        return None
+    brace = error_text.find("{")
+    if brace >= 0:
+        try:
+            doc = json.loads(error_text[brace:])
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            details = doc.get("details")
+            if not isinstance(details, dict) and isinstance(doc.get("error"), dict):
+                details = doc["error"].get("details")
+            if isinstance(details, dict) and str(details.get("reason", "")).lower() == "volume_cap":
+                cand = _safe_pos_float(details.get("max_qty"))
+                if cand is not None:
+                    return cand
+            if str(doc.get("reason", "")).lower() == "volume_cap":
+                cand = _safe_pos_float(doc.get("max_qty"))
+                if cand is not None:
+                    return cand
+    match = re.search(r'"max_qty"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)"?', error_text)
+    if match:
+        return _safe_pos_float(match.group(1))
+    return None
+
+
+def open_order_remaining_notional(order: OpenOrder, fallback_price: float = 0.5) -> float:
+    """Compute remaining USD notional reserved by an open buy order."""
+    px = order.limit_price if (order.limit_price is not None and order.limit_price > 0.0) else fallback_price
+    if not math.isfinite(px) or px <= 0.0:
+        px = 0.5
+    if order.qty is not None:
+        return max(0.0, order.qty - order.filled_qty) * px
+    if order.notional is not None:
+        filled_usd = (order.filled_qty * px) if order.filled_qty > 0.0 else 0.0
+        return max(0.0, order.notional - filled_usd)
+    return 0.0
+
+
+def stale_limit_reason(
+    order: OpenOrder,
+    quote: BookQuote | None,
+    *,
+    now: float,
+    max_age_sec: float = STALE_LIMIT_MAX_AGE_SEC,
+    max_bid_drift: float = STALE_LIMIT_MAX_BID_DRIFT,
+) -> str | None:
+    """Return cancellation reason for a stale open race limit buy, or None to keep resting.
+
+    ABSOLUTE GUARD: bind orders starting with 'mf1:' are NEVER cancelled.
+    """
+    if is_bind_order(order):
+        return None
+    if not order.order_id:
+        return None
+    if order.side != "buy" or order.order_type != "limit":
+        return None
+    if not is_prediction_symbol(order.symbol):
+        return None
+    if order.created_at > 0.0 and (now - order.created_at) > max_age_sec:
+        return f"age_{int(now - order.created_at)}s"
+    if quote is None:
+        return "missing_quote"
+    if order.limit_price is not None and abs(quote.bid - order.limit_price) > max_bid_drift + 1e-12:
+        return f"drift_{abs(quote.bid - order.limit_price):.4f}"
+    return None
+
+
+def cancel_stale_open_orders(
+    state: BotState,
+    open_orders: list[OpenOrder],
+    public_books: Mapping[str, BookQuote] | None,
+    *,
+    now: float,
+) -> tuple[list[OpenOrder], int, set[str]]:
+    """Cancel stale open race limit buys (never touching mf1: bind orders).
+
+    Orders with cancel_requested=True or pending_cancel/canceling status stay active
+    (reserving notional) without re-sending DELETE. Returns (active, cancelled, cancelled_symbols).
+    """
+    active: list[OpenOrder] = []
+    cancelled = 0
+    cancelled_symbols: set[str] = set()
+    for order in open_orders:
+        if order.cancel_requested or order.status in PENDING_CANCEL_STATUSES:
+            active.append(order)
+            continue
+        quote = public_books.get(order.symbol) if public_books is not None else None
+        reason = stale_limit_reason(order, quote, now=now) if public_books is not None else None
+        if reason is None:
+            active.append(order)
+            continue
+        # Defense-in-depth re-check before issuing DELETE.
+        if is_bind_order(order):
+            active.append(order)
+            continue
+        try:
+            api_json(
+                state.base_url,
+                state.api_key,
+                f"/v1/orders/{quote_path(order.order_id)}",
+                method="DELETE",
+            )
+            cancelled += 1
+            if order.symbol:
+                cancelled_symbols.add(order.symbol)
+            ts = datetime.now(timezone.utc).isoformat()
+            print(
+                f"[{ts}] CANCEL {order.symbol} order={order.order_id} "
+                f"id={order.client_order_id} reason={reason}"
+            )
+        except Exception as exc:
+            active.append(order)
+            ts = datetime.now(timezone.utc).isoformat()
+            print(
+                f"[{ts}] CANCEL_FAILED {order.symbol} order={order.order_id} "
+                f"reason={reason}: {exc}"
+            )
+    return active, cancelled, cancelled_symbols
+
+
+def cancel_open_buys_for_symbol(
+    state: BotState,
+    open_orders: list[OpenOrder],
+    symbol: str,
+) -> tuple[list[OpenOrder], int]:
+    """Cancel any resting non-mf1: open buy orders on symbol before submitting a sell."""
+    remaining: list[OpenOrder] = []
+    cancelled = 0
+    for order in open_orders:
+        if (
+            order.symbol == symbol
+            and order.side == "buy"
+            and order.order_id
+            and not is_bind_order(order)
+            and not order.cancel_requested
+            and order.status not in PENDING_CANCEL_STATUSES
+        ):
+            try:
+                api_json(
+                    state.base_url,
+                    state.api_key,
+                    f"/v1/orders/{quote_path(order.order_id)}",
+                    method="DELETE",
+                )
+                cancelled += 1
+                ts = datetime.now(timezone.utc).isoformat()
+                print(
+                    f"[{ts}] CANCEL {order.symbol} order={order.order_id} "
+                    f"id={order.client_order_id} reason=pre_sell_exit"
+                )
+            except Exception as exc:
+                remaining.append(order)
+                ts = datetime.now(timezone.utc).isoformat()
+                print(
+                    f"[{ts}] CANCEL_FAILED {order.symbol} order={order.order_id} "
+                    f"reason=pre_sell_exit: {exc}"
+                )
+        else:
+            remaining.append(order)
+    return remaining, cancelled
+
+
+def quote_path(segment: str) -> str:
+    return quote(segment, safe="")
 
 
 def _symbol_event_id(state: BotState, symbol: str, pos: PositionInfo) -> str:
@@ -1851,6 +2355,57 @@ def _symbol_min_qty(state: BotState, symbol: str) -> float:
     return 0.0
 
 
+def _symbol_price_increment(state: BotState, symbol: str) -> float:
+    meta = state.instrument_meta.get(symbol)
+    if isinstance(meta, dict):
+        val = _safe_pos_float(meta.get("price_increment"))
+        if val is not None:
+            return val
+    return DEFAULT_PRICE_INCREMENT
+
+
+def _symbol_qty_increment(state: BotState, symbol: str) -> float:
+    meta = state.instrument_meta.get(symbol)
+    if isinstance(meta, dict):
+        val = _safe_pos_float(meta.get("qty_increment"))
+        if val is not None:
+            return val
+    return DEFAULT_QTY_INCREMENT
+
+
+def summarize_open_buys(
+    state: BotState,
+    open_orders: list[OpenOrder],
+    positions: Mapping[str, PositionInfo],
+    public_books: Mapping[str, BookQuote] | None,
+) -> tuple[set[str], dict[str, float], dict[str, float], float, dict[str, str]]:
+    """Aggregate open buy reservations across symbol, event, total exposure, and stems."""
+    open_buy_symbols: set[str] = set()
+    reserved_by_symbol: dict[str, float] = {}
+    reserved_by_event: dict[str, float] = {}
+    reserved_stems: dict[str, str] = {}
+    reserved_total = 0.0
+    for order in open_orders:
+        if order.side != "buy" or is_bind_order(order):
+            continue
+        if not is_prediction_symbol(order.symbol):
+            continue
+        open_buy_symbols.add(order.symbol)
+        fallback_px = (
+            public_books[order.symbol].mid
+            if (public_books is not None and order.symbol in public_books)
+            else 0.5
+        )
+        rem = open_order_remaining_notional(order, fallback_price=fallback_px)
+        reserved_by_symbol[order.symbol] = reserved_by_symbol.get(order.symbol, 0.0) + rem
+        reserved_total += rem
+        ev_id = order.event_id or _symbol_event_id(state, order.symbol, positions.get(order.symbol, PositionInfo()))
+        if ev_id:
+            reserved_by_event[ev_id] = reserved_by_event.get(ev_id, 0.0) + rem
+        reserved_stems[market_stem(order.symbol)] = order.symbol
+    return open_buy_symbols, reserved_by_symbol, reserved_by_event, reserved_total, reserved_stems
+
+
 def run_step(state: BotState) -> None:
     account = api_json(state.base_url, state.api_key, "/v1/account")
     equity = float(account.get("equity") or 0.0)
@@ -1866,15 +2421,35 @@ def run_step(state: BotState) -> None:
         elif pos.event_id and sym not in state.instrument_meta:
             state.instrument_meta[sym] = {"event_id": pos.event_id, "price_increment": None, "qty_increment": None, "min_qty": None}
 
+    open_orders_ok = False
+    open_orders: list[OpenOrder] = []
+    try:
+        open_orders = fetch_open_orders(state)
+        open_orders_ok = True
+    except Exception as exc:
+        ts = datetime.now(timezone.utc).isoformat()
+        print(f"[{ts}] open orders fetch failed (new buys paused this cycle): {exc}", file=sys.stderr)
+
     symbols = current_symbols(state, positions)
+    open_pred_syms = [o.symbol for o in open_orders if not is_bind_order(o) and is_prediction_symbol(o.symbol)]
+    quote_symbols = list(dict.fromkeys([*symbols, *open_pred_syms]))
+
     public_books: dict[str, BookQuote] | None = None
     if state.use_public_prices:
         try:
-            public_books = fetch_public_books(state, symbols)
+            public_books = fetch_public_books(state, quote_symbols)
         except Exception as exc:
             ts = datetime.now(timezone.utc).isoformat()
             print(f"[{ts}] price source failed, cycle skipped: {exc}", file=sys.stderr)
             return
+
+    now = time.time()
+    cancelled_count = 0
+    cancelled_symbols: set[str] = set()
+    if open_orders_ok and open_orders:
+        open_orders, cancelled_count, cancelled_symbols = cancel_stale_open_orders(
+            state, open_orders, public_books, now=now
+        )
 
     # Track total exposure, per-event exposure, and active market stems (anti-hedging).
     total_exposure = 0.0
@@ -1901,7 +2476,20 @@ def run_step(state: BotState) -> None:
         if is_prediction_symbol(sym):
             held_stems[market_stem(sym)] = sym
 
-    now = time.time()
+    # Reserve remaining notional of uncancelled open buy orders across all budgets.
+    open_buy_symbols, reserved_by_symbol, reserved_by_event, reserved_total, reserved_stems = summarize_open_buys(
+        state, open_orders, positions, public_books
+    )
+    # Prevent same-cycle cancel-replace races while async 500ms DELETE settles.
+    open_buy_symbols.update(cancelled_symbols)
+    total_exposure += reserved_total
+    if available_cash is not None and reserved_total > 0.0:
+        available_cash = max(0.0, available_cash - reserved_total)
+    for ev_id, rem in reserved_by_event.items():
+        event_exposure[ev_id] = event_exposure.get(ev_id, 0.0) + rem
+    for stem, sym in reserved_stems.items():
+        held_stems.setdefault(stem, sym)
+
     n_carry_monitored = 0
     n_mr_monitored = 0
     carry_skips: list[str] = []
@@ -1967,6 +2555,9 @@ def run_step(state: BotState) -> None:
         ev_id = _symbol_event_id(state, symbol, pos)
         ev_exp = event_exposure.get(ev_id, 0.0) if ev_id else 0.0
         min_qty = _symbol_min_qty(state, symbol)
+        price_inc = _symbol_price_increment(state, symbol)
+        qty_inc = _symbol_qty_increment(state, symbol)
+        reserved_pos = reserved_by_symbol.get(symbol, 0.0)
 
         try:
             if carry_mode:
@@ -1981,8 +2572,11 @@ def run_step(state: BotState) -> None:
                     total_exposure=total_exposure,
                     event_id=ev_id or None,
                     event_exposure=ev_exp,
+                    reserved_pos_notional=reserved_pos,
                     held_stems=held_stems,
                     min_qty=min_qty,
+                    price_increment=price_inc,
+                    qty_increment=qty_inc,
                     last_trade_at=state.last_trade_at.get(symbol, 0.0),
                     now=now,
                     asset_class=ASSET_CLASS,
@@ -2021,30 +2615,90 @@ def run_step(state: BotState) -> None:
         if plan is None:
             continue
 
+        # Never duplicate buys or open new buys when open-order state is unknown.
+        if plan.side == "buy":
+            if not open_orders_ok:
+                if carry_mode and len(carry_skips) < 6:
+                    carry_skips.append(f"{symbol}=open_orders_unavailable")
+                continue
+            if symbol in open_buy_symbols:
+                if carry_mode and len(carry_skips) < 6:
+                    carry_skips.append(f"{symbol}=open_buy_exists")
+                continue
+
+        # Before submitting a sell (e.g. emergency stop), cancel any resting open buy on this symbol.
+        if plan.side == "sell" and open_orders:
+            open_orders, pre_sell_cancels = cancel_open_buys_for_symbol(state, open_orders, symbol)
+            cancelled_count += pre_sell_cancels
+
         client_order_id = state.next_client_order_id()
         order_request = plan.to_payload(client_order_id)
+        accepted: dict[str, Any] | None = None
         try:
             accepted = api_json(state.base_url, state.api_key, "/v1/orders", payload=order_request)
         except (RuntimeError, OSError) as exc:
+            err_text = str(exc)
             ts = datetime.now(timezone.utc).isoformat()
-            print(f"[{ts}] REFUSED {order_request['side']} {symbol} reason={plan.reason} id={client_order_id}: {exc}")
-            continue
+            print(
+                f"[{ts}] REFUSED {order_request['side']} {order_request['type']} {symbol} "
+                f"reason={plan.reason} id={client_order_id}: {err_text}"
+            )
+            is_422 = "HTTP 422" in err_text
+            if is_422 and plan.side == "buy" and plan.order_type == "limit":
+                max_qty = parse_volume_cap_max_qty(err_text)
+                if max_qty is not None:
+                    new_qty = floor_to_increment(0.95 * max_qty, qty_inc)
+                    new_qty_str = format_decimal_step(0.95 * max_qty, qty_inc)
+                    limit_px = float(order_request["limit_price"])
+                    min_trade_usd = equity * (CARRY_MIN_TRADE_FRAC if carry_mode else MIN_TRADE_FRAC)
+                    if new_qty > 0.0 and new_qty_str != "0" and new_qty >= max(min_qty, min_trade_usd / limit_px):
+                        client_order_id = state.next_client_order_id()
+                        retry_req = dict(order_request)
+                        retry_req["client_order_id"] = client_order_id
+                        retry_req["qty"] = new_qty_str
+                        try:
+                            accepted = api_json(state.base_url, state.api_key, "/v1/orders", payload=retry_req)
+                            order_request = retry_req
+                        except (RuntimeError, OSError) as retry_exc:
+                            ts2 = datetime.now(timezone.utc).isoformat()
+                            print(
+                                f"[{ts2}] REFUSED_RETRY {retry_req['side']} {retry_req['type']} {symbol} "
+                                f"id={client_order_id}: {retry_exc}"
+                            )
+            if accepted is None:
+                if is_422:
+                    state.last_trade_at[symbol] = now
+                    save_bot_state(state)
+                continue
+
+        accepted_order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
+        accepted_receipt = accepted.get("receipt") if isinstance(accepted.get("receipt"), dict) else {}
+        order_status = str(accepted_order.get("status", "accepted"))
+        order_id = accepted_receipt.get("order_id") or accepted_order.get("id") or ""
 
         state.last_trade_at[symbol] = now
         if plan.side == "buy":
-            spend = float(plan.notional or "0")
+            if "notional" in order_request:
+                spend = float(order_request["notional"])
+            elif "limit_price" in order_request and "qty" in order_request:
+                spend = float(order_request["qty"]) * float(order_request["limit_price"])
+            else:
+                spend = plan.delta_notional
             fill_px = plan.price if plan.price > 0.0 else price
             total_exposure += spend
+            reserved_by_symbol[symbol] = reserved_by_symbol.get(symbol, 0.0) + spend
+            open_buy_symbols.add(symbol)
             if ev_id:
                 event_exposure[ev_id] = event_exposure.get(ev_id, 0.0) + spend
             held_stems[market_stem(symbol)] = symbol
             if available_cash is not None:
                 available_cash = max(0.0, available_cash - spend)
-            buy_qty = spend / fill_px if fill_px > 0.0 else 0.0
-            if pos.qty > 0.0 and pos.avg_entry_price is not None and math.isfinite(pos.avg_entry_price) and buy_qty > 0.0:
-                state.entry_prices[symbol] = (pos.qty * pos.avg_entry_price + buy_qty * fill_px) / (pos.qty + buy_qty)
-            else:
-                state.entry_prices[symbol] = fill_px
+            if plan.order_type == "market" or order_status.lower() == "filled":
+                buy_qty = spend / fill_px if fill_px > 0.0 else 0.0
+                if pos.qty > 0.0 and pos.avg_entry_price is not None and math.isfinite(pos.avg_entry_price) and buy_qty > 0.0:
+                    state.entry_prices[symbol] = (pos.qty * pos.avg_entry_price + buy_qty * fill_px) / (pos.qty + buy_qty)
+                else:
+                    state.entry_prices[symbol] = fill_px
         elif plan.reason in ("mean_reversion_exit", "stop_loss", "safety_band_exit", "carry_emergency_stop"):
             released = abs(plan.delta_notional)
             total_exposure = max(0.0, total_exposure - released)
@@ -2063,14 +2717,15 @@ def run_step(state: BotState) -> None:
                 available_cash += released
         save_bot_state(state)
 
-        accepted_order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
-        accepted_receipt = accepted.get("receipt") if isinstance(accepted.get("receipt"), dict) else {}
-        order_status = accepted_order.get("status", "accepted")
-        order_id = accepted_receipt.get("order_id") or accepted_order.get("id") or ""
-        size_desc = f"${order_request['notional']}" if "notional" in order_request else order_request["qty"]
+        if "notional" in order_request:
+            size_desc = f"${order_request['notional']}"
+        elif "limit_price" in order_request:
+            size_desc = f"{order_request['qty']}@{order_request['limit_price']}"
+        else:
+            size_desc = order_request["qty"]
         ts = datetime.now(timezone.utc).isoformat()
         print(
-            f"[{ts}] {order_request['side']} {size_desc} {symbol} reason={plan.reason} "
+            f"[{ts}] {order_request['side']} {order_request['type']} {size_desc} {symbol} reason={plan.reason} "
             f"edge={plan.edge:+.4f} fv={plan.fair_value:.4f} vol={plan.volatility:.4f} "
             f"id={client_order_id} order={order_id} status={order_status}"
         )
@@ -2081,17 +2736,18 @@ def run_step(state: BotState) -> None:
     skip_desc = f" carry_skips=[{', '.join(carry_skips)}]" if carry_skips else ""
     print(
         f"[{ts}] cycle eq=${equity:.2f} exp=${total_exposure:.2f} ({total_exposure / equity * 100.0:.1f}%) "
-        f"cash={cash_desc} held={held_count} events={len(event_exposure)} "
-        f"carry={n_carry_monitored} mr={n_mr_monitored}{skip_desc}"
+        f"cash={cash_desc} held={held_count} open={len(open_buy_symbols)} cancelled={cancelled_count} "
+        f"events={len(event_exposure)} carry={n_carry_monitored} mr={n_mr_monitored}{skip_desc}"
     )
 
 
 def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
-    """Run an offline deterministic simulation exercising carry, MR, avg_cost, event cap, and VWAP guard."""
+    """Run an offline deterministic simulation exercising v3 maker/taker, stale cancel, and guards."""
     now = CARRY_MAX_END_TS - 12.0 * 3600.0
     equity = 10_000.0
     sample_contracts = [
         Contract("ELECTION_WIN_NO.POLYMARKET", "tok_carry_no", 85_000.0, now + 10.0 * 3600.0),
+        Contract("TIGHT_CARRY_NO.POLYMARKET", "tok_tight_no", 95_000.0, now + 8.0 * 3600.0),
         Contract("FED_CUT_MAR_YES.POLYMARKET", "tok_a", 50_000.0, now + 20 * DAY_SEC),
         Contract("FED_CUT_MAR_NO.POLYMARKET", "tok_a_no", 45_000.0, now + 20 * DAY_SEC),
         Contract("ETH_5K_2027_YES.POLYMARKET", "tok_b", 35_000.0, now + 30 * DAY_SEC),
@@ -2102,6 +2758,8 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     ]
     deep_carry_bids = ((0.976, 1500.0), (0.974, 1500.0), (0.970, 2000.0))
     deep_carry_asks = ((0.980, 1200.0), (0.982, 1200.0))
+    tight_bids = ((0.978, 2000.0), (0.977, 2000.0))
+    tight_asks = ((0.980, 2000.0), (0.981, 2000.0))
     thin_carry_bids = ((0.976, 50.0), (0.950, 200.0), (0.920, 2000.0))
     sample_books = {
         "tok_carry_no": BookQuote(
@@ -2113,6 +2771,18 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
             asks=deep_carry_asks,
             touch_ask_usd=0.980 * 1200.0,
             near_bid_usd=0.976 * 1500.0 + 0.974 * 1500.0,
+            near_ask_usd=0.980 * 1200.0 + 0.982 * 1200.0,
+        ),
+        "tok_tight_no": BookQuote(
+            0.978,
+            0.980,
+            bid_size=2000.0,
+            ask_size=2000.0,
+            bids=tight_bids,
+            asks=tight_asks,
+            touch_ask_usd=0.980 * 2000.0,
+            near_bid_usd=0.978 * 2000.0 + 0.977 * 2000.0,
+            near_ask_usd=0.980 * 2000.0 + 0.981 * 2000.0,
         ),
         "tok_a": BookQuote(
             0.495,
@@ -2135,6 +2805,7 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
             asks=deep_carry_asks,
             touch_ask_usd=0.980 * 1200.0,
             near_bid_usd=0.976 * 1500.0 + 0.974 * 1500.0,
+            near_ask_usd=0.980 * 1200.0 + 0.982 * 1200.0,
         ),
         "tok_e": BookQuote(0.05, 0.07, liquidity_usd=2_000.0),
         "tok_btc": BookQuote(0.49, 0.51, liquidity_usd=9_000.0),
@@ -2145,21 +2816,39 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     seq = 1
     orders: list[dict[str, Any]] = []
 
-    carry_plan = compute_order_plan(
-        symbol="ELECTION_WIN_NO.POLYMARKET",
-        closes=[],
+    # Tight spread (<= 0.002) with low drag (<= 45 bps) -> taker market buy.
+    tight_plan, _ = evaluate_carry_order_plan(
+        symbol="TIGHT_CARRY_NO.POLYMARKET",
         equity=equity,
         available_cash=equity,
+        ends_at=now + 8.0 * 3600.0,
+        quote=sample_books["tok_tight_no"],
+        event_id="evt_tight",
+        min_qty=5.0,
+        price_increment=0.001,
+        qty_increment=0.01,
+        now=now,
+    )
+    if tight_plan is not None:
+        orders.append(tight_plan.to_payload(format_client_order_id(commit8, seq)))
+        seq += 1
+
+    # Wider spread (0.004 > 0.002) -> passive maker limit buy at 0.977.
+    maker_plan, _ = evaluate_carry_order_plan(
+        symbol="ELECTION_WIN_NO.POLYMARKET",
+        equity=equity,
+        available_cash=equity - 460.0,
+        total_exposure=460.0,
         ends_at=now + 10.0 * 3600.0,
         quote=sample_books["tok_carry_no"],
         event_id="evt_election",
-        event_exposure=0.0,
         min_qty=5.0,
+        price_increment=0.001,
+        qty_increment=0.01,
         now=now,
-        is_carry=True,
     )
-    if carry_plan is not None:
-        orders.append(carry_plan.to_payload(format_client_order_id(commit8, seq)))
+    if maker_plan is not None:
+        orders.append(maker_plan.to_payload(format_client_order_id(commit8, seq)))
         seq += 1
 
     # Deep MR dip clears 2 * 0.05 * p * (1 - p) + spread + 0.010 hurdle.
@@ -2168,8 +2857,8 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
         symbol="FED_CUT_MAR_YES.POLYMARKET",
         closes=dip_history,
         equity=equity,
-        available_cash=equity - 425.0,
-        total_exposure=425.0,
+        available_cash=equity - 920.0,
+        total_exposure=920.0,
         quote=sample_books["tok_a"],
         event_id="evt_fed",
         min_qty=5.0,
@@ -2195,14 +2884,15 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     )
     parsed_avg_cost = parsed_pos["ELECTION_WIN_NO.POLYMARKET"].avg_entry_price
 
-    # Check event_id concentration cap (already at 12.8% of $10k -> below $120 min trade room).
+    # Check event_id concentration cap (18.9% of $10k -> $10 room < $25 carry min trade).
     _, event_cap_reason = evaluate_carry_order_plan(
         symbol="ELECTION_WIN_NO.POLYMARKET",
         equity=equity,
         quote=sample_books["tok_carry_no"],
         ends_at=now + 10.0 * 3600.0,
         event_id="evt_election",
-        event_exposure=1280.0,
+        event_exposure=1890.0,
+        price_increment=0.001,
         now=now,
     )
 
@@ -2214,13 +2904,39 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
         asks=deep_carry_asks,
         touch_ask_usd=0.980 * 1200.0,
         near_bid_usd=1300.0,
+        near_ask_usd=0.980 * 1200.0 + 0.982 * 1200.0,
     )
     thin_plan, thin_reason = evaluate_carry_order_plan(
         symbol="ELECTION_WIN_NO.POLYMARKET",
         equity=equity,
         quote=thin_quote,
         ends_at=now + 10.0 * 3600.0,
+        price_increment=0.001,
         now=now,
+    )
+
+    # Verify mf1: bind order never cancels while stale race limit does.
+    bind_ord = OpenOrder(
+        order_id="ord_bind",
+        client_order_id="mf1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        symbol="BTC-USD",
+        side="buy",
+        order_type="limit",
+        status="open",
+        qty=0.0001,
+        limit_price=1.0,
+        created_at=now - 10_000.0,
+    )
+    stale_ord = OpenOrder(
+        order_id="ord_stale",
+        client_order_id="mf1.00000000.99",
+        symbol="ELECTION_WIN_NO.POLYMARKET",
+        side="buy",
+        order_type="limit",
+        status="open",
+        qty=200.0,
+        limit_price=0.977,
+        created_at=now - 300.0,
     )
 
     out_of_class_refused = False
@@ -2233,16 +2949,22 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     noisy_mppm = compute_mppm_gamma10([0.08, -0.07, 0.09, -0.06, 0.07, -0.08, 0.06, -0.06])
     return {
         "mode": "dry-run",
+        "version": "v3",
+        "carry_max_end_iso": CARRY_MAX_END_ISO,
         "carry_picked_symbols": [c.symbol for c in carry_picked],
         "picked_symbols": [c.symbol for c in picked],
         "planned_orders": orders,
         "tagged_share": 1.0 if orders else 0.0,
+        "max_total_exposure_frac": MAX_TOTAL_EXPOSURE_FRAC,
         "max_pos_frac_cap": HARD_MAX_POS_FRAC,
+        "default_max_pos_frac": DEFAULT_MAX_POS_FRAC,
         "max_event_exposure_frac": MAX_EVENT_EXPOSURE_FRAC,
         "parsed_avg_cost": parsed_avg_cost,
         "event_cap_blocked": event_cap_reason == "event_cap",
         "vwap_guard_blocked": thin_plan is None and thin_reason.startswith(("mark_drag_", "insufficient_bid_depth")),
         "vwap_guard_reason": thin_reason,
+        "bind_order_protected": stale_limit_reason(bind_ord, None, now=now) is None,
+        "stale_limit_detected": stale_limit_reason(stale_ord, sample_books["tok_carry_no"], now=now) is not None,
         "out_of_class_refused": out_of_class_refused,
         "sample_mppm_gamma10_smooth": round(smooth_mppm, 4),
         "sample_mppm_gamma10_noisy": round(noisy_mppm, 4),
