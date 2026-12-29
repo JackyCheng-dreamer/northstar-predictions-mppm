@@ -64,7 +64,7 @@ import re
 import statistics
 import sys
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -110,20 +110,22 @@ CARRY_MAX_END_TS = datetime.fromisoformat(CARRY_MAX_END_ISO.replace("Z", "+00:00
 GAMMA_NEAR_END_MAX_ISO = "2027-01-02T23:00:00Z"
 CARRY_MIN_HOURS_TO_END = 0.25
 CARRY_MAX_HOURS_TO_END = 90.0
-CARRY_MIN_ASK = 0.920
-CARRY_MAX_ASK = 0.993
-CARRY_MAX_SPREAD = 0.008
-CARRY_MIN_TOUCH_ASK_USD = 400.0
-CARRY_MIN_NEAR_BID_USD = 1200.0
+CARRY_MIN_ASK = 0.895
+CARRY_MAX_ASK = 0.997
+CARRY_MAX_SPREAD = 0.012
+CARRY_MIN_NEAR_ASK_USD = 300.0
+CARRY_MIN_NEAR_BID_USD = 800.0
 CARRY_MAX_PICKS_PER_EVENT = 2
-CARRY_MIN_NET_YIELD = 0.0045
-CARRY_FULL_NET_YIELD = 0.0080
-CARRY_MIN_TARGET_FRAC = 0.045
+CARRY_MIN_NET_YIELD = 0.0025
+CARRY_FULL_NET_YIELD = 0.0075
+CARRY_MIN_TARGET_FRAC = 0.035
 CARRY_MAX_TARGET_FRAC = 0.085
 CARRY_SINGLE_ORDER_FRAC = 0.0425
+CARRY_NEAR_ASK_CAP_FRAC = 0.60
 CARRY_TOUCH_ASK_CAP_FRAC = 0.40
 CARRY_NEAR_BID_CAP_FRAC = 0.35
-CARRY_MAX_MARK_DRAG = 0.007  # <= 70 bps instant mark-to-book drag (vwap >= best_ask * 0.993)
+CARRY_MIN_TRADE_FRAC = 0.0025
+CARRY_MAX_MARK_DRAG = 0.007  # base 70 bps mark-to-book drag floor (adaptive up to 120 bps)
 CARRY_STOP_DROP = 0.065
 CARRY_STOP_CEIL = 0.88
 CARRY_ENTRY_AVG_FLOOR = 0.90
@@ -137,6 +139,7 @@ PICK_MAX_SPREAD = 0.05
 PICK_MIN_VOLUME = 1000.0
 PICK_MIN_LIQUIDITY = 250.0
 DEPTH_BAND = 0.02
+NEAR_ASK_BAND = 0.003
 NEAR_BID_BAND = 0.005
 MR_MIN_TOUCH_ASK_USD = 600.0
 MR_MIN_NEAR_BID_USD = 1500.0
@@ -154,7 +157,7 @@ DEFAULT_ENTRY_EDGE_MIN = 0.012
 DEFAULT_EXIT_EDGE_MIN = 0.006
 DEFAULT_STOP_LOSS_FRAC = 0.12
 MAX_DISLOCATION = 0.15
-DEFAULT_COOLDOWN_SEC = 90.0
+DEFAULT_COOLDOWN_SEC = 45.0
 HISTORY_MAXLEN = 64
 
 # Polymarket CLOB batching & lookup retry cadence.
@@ -344,7 +347,7 @@ def compute_carry_target_fraction(
     *,
     max_pos_frac: float = DEFAULT_MAX_POS_FRAC,
 ) -> float:
-    """Scale certainty-carry target fraction gently from 4.5%..8.5% over +45..+80 bps net yield."""
+    """Scale certainty-carry target fraction gently from 3.5%..8.5% over +25..+75 bps net yield."""
     if not math.isfinite(net_yield) or net_yield < CARRY_MIN_NET_YIELD:
         return 0.0
     if not math.isfinite(max_pos_frac) or max_pos_frac <= 0.0:
@@ -356,6 +359,38 @@ def compute_carry_target_fraction(
         ratio = (net_yield - CARRY_MIN_NET_YIELD) / (CARRY_FULL_NET_YIELD - CARRY_MIN_NET_YIELD)
         raw = CARRY_MIN_TARGET_FRAC + max(0.0, min(1.0, ratio)) * (CARRY_MAX_TARGET_FRAC - CARRY_MIN_TARGET_FRAC)
     return min(cap, max(0.0, raw))
+
+
+def simulate_buy_vwap(
+    asks: Sequence[tuple[float, float]],
+    notional_usd: float,
+) -> float | None:
+    """Walk ascending L2 ask levels to spend notional_usd and return exact avg fill price.
+
+    Returns None when asks is empty, notional_usd <= 0, or total ask depth < notional_usd.
+    """
+    if not asks or not math.isfinite(notional_usd) or notional_usd <= 0.0:
+        return None
+    valid_levels: list[tuple[float, float]] = []
+    for lvl in asks:
+        if len(lvl) != 2:
+            continue
+        p, sz = float(lvl[0]), float(lvl[1])
+        if math.isfinite(p) and 0.0 < p < 1.0 and math.isfinite(sz) and sz > 0.0:
+            valid_levels.append((p, sz))
+    if not valid_levels:
+        return None
+    valid_levels.sort(key=lambda item: item[0])
+
+    remaining_usd = notional_usd
+    shares = 0.0
+    for p, sz in valid_levels:
+        take_usd = min(remaining_usd, p * sz)
+        shares += take_usd / p
+        remaining_usd -= take_usd
+        if remaining_usd <= 1e-9:
+            return (notional_usd / shares) if shares > 0.0 else None
+    return None
 
 
 def simulate_sell_vwap(
@@ -402,6 +437,7 @@ class BookQuote:
     asks: tuple[tuple[float, float], ...] = ()
     touch_ask_usd: float | None = None
     near_bid_usd: float | None = None
+    near_ask_usd: float | None = None
 
     @property
     def mid(self) -> float:
@@ -514,6 +550,7 @@ class BotState:
     ends_at_by_symbol: dict[str, float] = field(default_factory=dict)
     carry_symbols: set[str] = field(default_factory=set)
     history_seeded: set[str] = field(default_factory=set)
+    seed_attempted: set[str] = field(default_factory=set)
 
     def next_client_order_id(self) -> str:
         """Advance and atomically persist a strictly monotonic mf1.<commit8>.<n> order tag."""
@@ -648,7 +685,7 @@ def select_carry_contracts(
     min_ask: float = CARRY_MIN_ASK,
     max_ask: float = CARRY_MAX_ASK,
     max_spread: float = CARRY_MAX_SPREAD,
-    min_touch_ask_usd: float = CARRY_MIN_TOUCH_ASK_USD,
+    min_near_ask_usd: float = CARRY_MIN_NEAR_ASK_USD,
     min_near_bid_usd: float = CARRY_MIN_NEAR_BID_USD,
     min_net_yield: float = CARRY_MIN_NET_YIELD,
     event_id_by_symbol: Mapping[str, str] | None = None,
@@ -683,8 +720,9 @@ def select_carry_contracts(
             continue
         if quote_obj.spread > max_spread:
             continue
-        if quote_obj.touch_ask_usd is not None and (
-            not math.isfinite(quote_obj.touch_ask_usd) or quote_obj.touch_ask_usd < min_touch_ask_usd
+        near_ask_eff = quote_obj.near_ask_usd if quote_obj.near_ask_usd is not None else quote_obj.touch_ask_usd
+        if near_ask_eff is not None and (
+            not math.isfinite(near_ask_eff) or near_ask_eff < min_near_ask_usd
         ):
             continue
         if quote_obj.near_bid_usd is not None and (
@@ -694,8 +732,8 @@ def select_carry_contracts(
         net_yield = compute_carry_net_yield(quote_obj.ask)
         if not math.isfinite(net_yield) or net_yield < min_net_yield:
             continue
-        if quote_obj.touch_ask_usd is not None and quote_obj.near_bid_usd is not None:
-            depth = min(quote_obj.touch_ask_usd, quote_obj.near_bid_usd)
+        if near_ask_eff is not None and quote_obj.near_bid_usd is not None:
+            depth = min(near_ask_eff, quote_obj.near_bid_usd)
         elif quote_obj.effective_liquidity_usd is not None and math.isfinite(quote_obj.effective_liquidity_usd):
             depth = max(0.0, quote_obj.effective_liquidity_usd)
         else:
@@ -846,7 +884,7 @@ def evaluate_carry_order_plan(
     max_pos_frac: float = DEFAULT_MAX_POS_FRAC,
     max_total_exposure_frac: float = MAX_TOTAL_EXPOSURE_FRAC,
     max_event_exposure_frac: float = MAX_EVENT_EXPOSURE_FRAC,
-    min_trade_frac: float = MIN_TRADE_FRAC,
+    min_trade_frac: float = CARRY_MIN_TRADE_FRAC,
     cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
     carry_max_end_ts: float = CARRY_MAX_END_TS,
     client_order_id: str | None = None,
@@ -926,8 +964,13 @@ def evaluate_carry_order_plan(
         return None, f"ask_{best_ask:.3f}"
     if spread < 0.0 or spread > CARRY_MAX_SPREAD:
         return None, f"spread_{spread:.3f}"
-    if quote is not None and quote.touch_ask_usd is not None and quote.touch_ask_usd < CARRY_MIN_TOUCH_ASK_USD:
-        return None, f"touch_ask_{quote.touch_ask_usd:.0f}"
+    near_ask_eff = (
+        (quote.near_ask_usd if quote.near_ask_usd is not None else quote.touch_ask_usd)
+        if quote is not None
+        else None
+    )
+    if near_ask_eff is not None and near_ask_eff < CARRY_MIN_NEAR_ASK_USD:
+        return None, f"near_ask_{near_ask_eff:.0f}"
     if quote is not None and quote.near_bid_usd is not None and quote.near_bid_usd < CARRY_MIN_NEAR_BID_USD:
         return None, f"near_bid_{quote.near_bid_usd:.0f}"
 
@@ -949,8 +992,8 @@ def evaluate_carry_order_plan(
     tranche_cap = equity * CARRY_SINGLE_ORDER_FRAC
     caps = [delta_notional, tranche_cap, event_room, per_pos_room, portfolio_room, cash_limit]
     depth_caps: list[float] = []
-    if quote is not None and quote.touch_ask_usd is not None:
-        depth_caps.append(CARRY_TOUCH_ASK_CAP_FRAC * quote.touch_ask_usd)
+    if near_ask_eff is not None:
+        depth_caps.append(CARRY_NEAR_ASK_CAP_FRAC * near_ask_eff)
     if quote is not None and quote.near_bid_usd is not None:
         depth_caps.append(CARRY_NEAR_BID_CAP_FRAC * quote.near_bid_usd)
     caps.extend(depth_caps)
@@ -969,7 +1012,18 @@ def evaluate_carry_order_plan(
             return None, "delta_below_min"
         return None, "below_min_trade"
 
-    add_qty = capped_buy / best_ask
+    exec_ask = best_ask
+    exec_net_yield = net_yield
+    if quote is not None and quote.asks:
+        vwap_ask = simulate_buy_vwap(quote.asks, capped_buy)
+        if vwap_ask is None:
+            return None, "insufficient_ask_depth"
+        exec_ask = vwap_ask
+        exec_net_yield = compute_carry_net_yield(exec_ask)
+        if not math.isfinite(exec_net_yield) or exec_net_yield < CARRY_MIN_NET_YIELD:
+            return None, f"exec_yield_{exec_net_yield * 10000:.0f}bps"
+
+    add_qty = capped_buy / exec_ask
     if math.isfinite(min_qty) and min_qty > 0.0 and add_qty < min_qty:
         return None, f"below_min_qty_{add_qty:.1f}"
 
@@ -978,8 +1032,9 @@ def evaluate_carry_order_plan(
         vwap = simulate_sell_vwap(quote.bids, proj_qty)
         if vwap is None:
             return None, "insufficient_bid_depth"
-        if vwap < best_ask * (1.0 - CARRY_MAX_MARK_DRAG):
-            drag_bps = (best_ask - vwap) / best_ask * 10000.0
+        max_drag = min(0.012, max(CARRY_MAX_MARK_DRAG, 0.45 * exec_net_yield))
+        if vwap < exec_ask * (1.0 - max_drag):
+            drag_bps = (exec_ask - vwap) / exec_ask * 10000.0
             return None, f"mark_drag_{drag_bps:.0f}bps"
 
     return (
@@ -993,9 +1048,9 @@ def evaluate_carry_order_plan(
             qty=None,
             target_frac=min(effective_cap, (current_value + capped_buy) / equity),
             delta_notional=capped_buy,
-            price=best_ask,
+            price=exec_ask,
             fair_value=1.0,
-            edge=net_yield,
+            edge=exec_net_yield,
             volatility=MIN_VOL_FLOOR,
             reason="certainty_carry_entry",
             client_order_id=client_order_id,
@@ -1018,7 +1073,7 @@ def compute_order_plan(
     asset_class: str = ASSET_CLASS,
     max_pos_frac: float = DEFAULT_MAX_POS_FRAC,
     max_total_exposure_frac: float = MAX_TOTAL_EXPOSURE_FRAC,
-    min_trade_frac: float = MIN_TRADE_FRAC,
+    min_trade_frac: float | None = None,
     min_warmup: int = MIN_WARMUP,
     entry_edge_min: float = DEFAULT_ENTRY_EDGE_MIN,
     exit_edge_min: float = DEFAULT_EXIT_EDGE_MIN,
@@ -1076,7 +1131,7 @@ def compute_order_plan(
             max_pos_frac=max_pos_frac,
             max_total_exposure_frac=max_total_exposure_frac,
             max_event_exposure_frac=max_event_exposure_frac,
-            min_trade_frac=min_trade_frac,
+            min_trade_frac=CARRY_MIN_TRADE_FRAC if min_trade_frac is None else min_trade_frac,
             cooldown_sec=cooldown_sec,
             client_order_id=client_order_id,
         )
@@ -1202,6 +1257,7 @@ def compute_order_plan(
     delta_notional = target_notional - current_value
 
     if delta_notional > 0.0:
+        mr_min_trade_frac = MIN_TRADE_FRAC if min_trade_frac is None else min_trade_frac
         cash_limit = max(0.0, equity - total_exposure) if available_cash is None else max(0.0, available_cash)
         portfolio_room = max(0.0, equity * max_total_exposure_frac - total_exposure)
         per_pos_room = max(0.0, equity * effective_cap - current_value)
@@ -1212,7 +1268,7 @@ def compute_order_plan(
         if quote is not None and quote.near_bid_usd is not None:
             caps.append(CARRY_NEAR_BID_CAP_FRAC * quote.near_bid_usd)
         capped_buy = floor_usd(min(caps))
-        if capped_buy < equity * min_trade_frac or capped_buy <= 0.0:
+        if capped_buy < equity * mr_min_trade_frac or capped_buy <= 0.0:
             return None
         add_qty = capped_buy / best_ask
         if math.isfinite(min_qty) and min_qty > 0.0 and add_qty < min_qty:
@@ -1241,7 +1297,8 @@ def compute_order_plan(
         )
 
     # Partial trim if position materially exceeds updated volatility-aware target.
-    if pos.qty > 0.0 and abs(delta_notional) >= equity * min_trade_frac:
+    mr_min_trade_frac = MIN_TRADE_FRAC if min_trade_frac is None else min_trade_frac
+    if pos.qty > 0.0 and abs(delta_notional) >= equity * mr_min_trade_frac:
         trim_qty = floor_qty(min(pos.qty, abs(delta_notional) / unit_value))
         if float(trim_qty) <= 0.0:
             return None
@@ -1544,6 +1601,7 @@ def fetch_books(tokens: list[str]) -> dict[str, BookQuote]:
             bid_liq: float | None = None
             ask_liq: float | None = None
             near_bid_usd: float | None = None
+            near_ask_usd: float | None = None
             if all(sz is not None for _, sz in bids):
                 sorted_bids = tuple(
                     sorted(((p, float(sz)) for p, sz in bids if sz is not None and sz > 0.0), key=lambda x: x[0], reverse=True)
@@ -1555,6 +1613,7 @@ def fetch_books(tokens: list[str]) -> dict[str, BookQuote]:
                     sorted(((p, float(sz)) for p, sz in asks if sz is not None and sz > 0.0), key=lambda x: x[0])
                 )
                 ask_liq = sum(p * sz for p, sz in sorted_asks if p <= best_ask + DEPTH_BAND + 1e-12)
+                near_ask_usd = sum(p * sz for p, sz in sorted_asks if p <= best_ask + NEAR_ASK_BAND + 1e-12)
             touch_ask_usd = (best_ask * best_ask_size) if best_ask_size is not None else None
             liq_usd = min(bid_liq, ask_liq) if bid_liq is not None and ask_liq is not None else None
             books[str(doc["asset_id"])] = BookQuote(
@@ -1567,6 +1626,7 @@ def fetch_books(tokens: list[str]) -> dict[str, BookQuote]:
                 asks=sorted_asks,
                 touch_ask_usd=touch_ask_usd,
                 near_bid_usd=near_bid_usd,
+                near_ask_usd=near_ask_usd,
             )
     return books
 
@@ -1890,16 +1950,17 @@ def run_step(state: BotState) -> None:
             and len(buf) < MIN_WARMUP
             and symbol in state.tokens
             and public_books is not None
-            and symbol not in state.history_seeded
+            and symbol not in state.seed_attempted
         ):
-            state.history_seeded.add(symbol)
+            state.seed_attempted.add(symbol)
             try:
                 seeded = fetch_price_history(state.tokens[symbol], maxlen=HISTORY_MAXLEN)
                 if seeded:
+                    state.history_seeded.add(symbol)
                     buf.extend(seeded)
             except Exception as exc:
                 ts = datetime.now(timezone.utc).isoformat()
-                print(f"[{ts}] history seed failed for {symbol}: {exc}", file=sys.stderr)
+                print(f"[{ts}] history seed unavailable for {symbol} (skipping future retries): {exc}", file=sys.stderr)
         state.priced_at[symbol] = now
         buf.append(price)
 

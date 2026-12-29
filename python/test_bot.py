@@ -251,10 +251,10 @@ class TestV2DualEngine(unittest.TestCase):
         expected_ny = (0.02 / 0.98) - (0.05 * 0.02)
         self.assertAlmostEqual(bot.compute_carry_net_yield(0.98), expected_ny, places=9)
         self.assertAlmostEqual(bot.compute_carry_net_yield(0.993), (0.007 / 0.993) - (0.05 * 0.007), places=9)
-        # Target fraction interpolates smoothly from 4.5%..8.5%.
-        self.assertEqual(bot.compute_carry_target_fraction(0.0044), 0.0)
-        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0045), 0.045, places=9)
-        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0080), 0.085, places=9)
+        # Target fraction interpolates smoothly from 3.5%..8.5% over +25..+75 bps.
+        self.assertEqual(bot.compute_carry_target_fraction(0.0024), 0.0)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0025), 0.035, places=9)
+        self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0075), 0.085, places=9)
         self.assertAlmostEqual(bot.compute_carry_target_fraction(0.0200, max_pos_frac=0.07), 0.07, places=9)
 
     def test_select_carry_allows_no_and_excludes_post_race_close(self) -> None:
@@ -268,12 +268,12 @@ class TestV2DualEngine(unittest.TestCase):
             bot.Contract("LOW_YIELD_NO.POLYMARKET", "t_lowy", 90_000.0, now + 12.0 * 3600.0),
         ]
         books = {
-            "t_no": bot.BookQuote(0.976, 0.980, touch_ask_usd=900.0, near_bid_usd=2_500.0),
-            "t_post": bot.BookQuote(0.976, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
-            "t_tiny": bot.BookQuote(0.976, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
-            "t_wide": bot.BookQuote(0.960, 0.980, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
-            "t_thin": bot.BookQuote(0.976, 0.980, touch_ask_usd=200.0, near_bid_usd=5_000.0),
-            "t_lowy": bot.BookQuote(0.992, 0.995, touch_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_no": bot.BookQuote(0.976, 0.980, near_ask_usd=900.0, near_bid_usd=2_500.0),
+            "t_post": bot.BookQuote(0.976, 0.980, near_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_tiny": bot.BookQuote(0.976, 0.980, near_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_wide": bot.BookQuote(0.960, 0.980, near_ask_usd=2_000.0, near_bid_usd=5_000.0),
+            "t_thin": bot.BookQuote(0.976, 0.980, near_ask_usd=200.0, near_bid_usd=5_000.0),
+            "t_lowy": bot.BookQuote(0.995, 0.998, near_ask_usd=2_000.0, near_bid_usd=5_000.0),
         }
         picked = bot.select_carry_contracts(contracts, books, now=now)
         self.assertEqual([c.symbol for c in picked], ["SOON_NO.POLYMARKET"])
@@ -287,15 +287,16 @@ class TestV2DualEngine(unittest.TestCase):
             asks=((0.980, 2000.0),),
             touch_ask_usd=1_960.0,
             near_bid_usd=3_900.0,
+            near_ask_usd=1_960.0,
         )
-        # Event exposure already at 12.5% of $10,000 leaves only $50 (< $120 min trade).
+        # Event exposure already at 12.9% of $10,000 leaves only $10 (< $25 carry min trade).
         plan, reason = bot.evaluate_carry_order_plan(
             symbol="STRIKE_B_NO.POLYMARKET",
             equity=10_000.0,
             quote=quote,
             ends_at=now + 6.0 * 3600.0,
             event_id="evt_rates",
-            event_exposure=1_250.0,
+            event_exposure=1_290.0,
             now=now,
         )
         self.assertIsNone(plan)
@@ -496,18 +497,19 @@ class TestV2DualEngine(unittest.TestCase):
             ["BRACKET_1_NO.POLYMARKET", "BRACKET_2_NO.POLYMARKET", "UNCORR_NO.POLYMARKET"],
         )
 
-        # On a $20k account, min_trade_usd = $240 > 0.40 * $450 ($180) -> explicit depth_cap reason.
+        # On a $100k account, carry min_trade_usd = $250. A $350 near_ask_usd gives 0.60 * $350 = $210 < $250 -> depth_cap.
         shallow = bot.BookQuote(
             0.976,
             0.980,
             bids=((0.976, 2000.0),),
-            asks=((0.980, 460.0),),
-            touch_ask_usd=450.0,
+            asks=((0.980, 357.0),),
+            touch_ask_usd=350.0,
+            near_ask_usd=350.0,
             near_bid_usd=1_952.0,
         )
         plan, reason = bot.evaluate_carry_order_plan(
             symbol="SHALLOW_NO.POLYMARKET",
-            equity=20_000.0,
+            equity=100_000.0,
             quote=shallow,
             ends_at=now + 6.0 * 3600.0,
             now=now,
@@ -553,6 +555,7 @@ class TestV2DualEngine(unittest.TestCase):
                 ],
                 "asks": [
                     {"price": "0.985", "size": "300"},
+                    {"price": "0.982", "size": "1000"},
                     {"price": "0.980", "size": "600"},
                 ],
             }
@@ -561,10 +564,137 @@ class TestV2DualEngine(unittest.TestCase):
             books = bot.fetch_books(["tok_l2"])
         q = books["tok_l2"]
         self.assertEqual([p for p, _ in q.bids], [0.976, 0.972, 0.970])
-        self.assertEqual([p for p, _ in q.asks], [0.980, 0.985])
+        self.assertEqual([p for p, _ in q.asks], [0.980, 0.982, 0.985])
         self.assertAlmostEqual(q.touch_ask_usd or 0.0, 0.980 * 600.0, places=6)
+        # Near-ask band is 0.003 above 0.980 -> includes 0.980 and 0.982, excludes 0.985.
+        self.assertAlmostEqual(q.near_ask_usd or 0.0, 0.980 * 600.0 + 0.982 * 1000.0, places=6)
         # Near-bid band is 0.005 below 0.976 -> includes 0.976 and 0.972, excludes 0.970.
         self.assertAlmostEqual(q.near_bid_usd or 0.0, 0.976 * 1000.0 + 0.972 * 500.0, places=6)
+
+    def test_simulate_buy_vwap_crumb_unlock_and_adaptive_drag(self) -> None:
+        asks = ((0.960, 100.0), (0.962, 200.0))
+        self.assertAlmostEqual(bot.simulate_buy_vwap(asks, 96.0) or 0.0, 0.960, places=9)
+        self.assertAlmostEqual(bot.simulate_buy_vwap(asks, 192.20) or 0.0, 0.961, places=9)
+        self.assertIsNone(bot.simulate_buy_vwap(asks, 500.0))
+        self.assertIsNone(bot.simulate_buy_vwap((), 100.0))
+        self.assertIsNone(bot.simulate_buy_vwap(asks, 0.0))
+
+        now = bot.CARRY_MAX_END_TS - 12.0 * 3600.0
+        # 0.001-tick crumb ($50 at 0.978) sitting in front of $5,000+ at 0.980 on a $100k account.
+        crumb_q = bot.BookQuote(
+            0.977,
+            0.978,
+            bid_size=6000.0,
+            ask_size=50.0,
+            bids=((0.977, 6000.0), (0.975, 6000.0)),
+            asks=((0.978, 50.0), (0.980, 6000.0)),
+            touch_ask_usd=0.978 * 50.0,
+            near_ask_usd=0.978 * 50.0 + 0.980 * 6000.0,
+            near_bid_usd=0.977 * 6000.0 + 0.975 * 6000.0,
+        )
+        plan, reason = bot.evaluate_carry_order_plan(
+            symbol="CRUMB_UNLOCK_NO.POLYMARKET",
+            equity=100_000.0,
+            quote=crumb_q,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNotNone(plan, msg=f"unexpected skip: {reason}")
+        assert plan is not None
+        self.assertEqual(plan.side, "buy")
+        # Avg exec ask sweeps $48.90 at 0.978 and rest at 0.980 -> strictly between 0.978 and 0.980.
+        self.assertGreater(plan.price, 0.978)
+        self.assertLess(plan.price, 0.980)
+        self.assertAlmostEqual(plan.edge, bot.compute_carry_net_yield(plan.price), places=9)
+
+        # 0.01-tick carry market (0.95/0.96, ~397 bps net) unlocks with adaptive max_drag (up to 120 bps).
+        tick01_q = bot.BookQuote(
+            0.950,
+            0.960,
+            bid_size=5000.0,
+            ask_size=5000.0,
+            bids=((0.950, 5000.0),),
+            asks=((0.960, 5000.0),),
+            touch_ask_usd=4_800.0,
+            near_ask_usd=4_800.0,
+            near_bid_usd=4_750.0,
+        )
+        tick01_plan, tick01_reason = bot.evaluate_carry_order_plan(
+            symbol="TICK01_NO.POLYMARKET",
+            equity=100_000.0,
+            quote=tick01_q,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNotNone(tick01_plan, msg=f"unexpected skip: {tick01_reason}")
+        self.assertEqual(bot.CARRY_MIN_TRADE_FRAC, 0.0025)
+        self.assertEqual(bot.MIN_TRADE_FRAC, 0.012)
+
+        # Low-yield sweep: touch ask passes min yield, but sweeping deeper asks falls below +25 bps.
+        sweep_fail_q = bot.BookQuote(
+            0.994,
+            0.996,
+            bids=((0.994, 5000.0),),
+            asks=((0.996, 50.0), (0.9985, 5000.0)),
+            touch_ask_usd=49.8,
+            near_ask_usd=49.8 + 4_992.5,
+            near_bid_usd=4_970.0,
+        )
+        fail_plan, fail_reason = bot.evaluate_carry_order_plan(
+            symbol="SWEEP_LOWY_NO.POLYMARKET",
+            equity=10_000.0,
+            quote=sweep_fail_q,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNone(fail_plan)
+        self.assertTrue(fail_reason.startswith("exec_yield_"))
+
+        # Small carry tranche ($250 on $100k via 0.60 * $420 = $252) passes CARRY_MIN_TRADE_FRAC=0.0025.
+        mini_q = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 2000.0),),
+            asks=((0.980, 429.0),),
+            touch_ask_usd=420.0,
+            near_ask_usd=420.0,
+            near_bid_usd=1_952.0,
+        )
+        mini_plan, mini_reason = bot.evaluate_carry_order_plan(
+            symbol="MINI_TRANCHE_NO.POLYMARKET",
+            equity=100_000.0,
+            quote=mini_q,
+            ends_at=now + 6.0 * 3600.0,
+            now=now,
+        )
+        self.assertIsNotNone(mini_plan, msg=f"unexpected skip: {mini_reason}")
+        assert mini_plan is not None
+        self.assertAlmostEqual(float(mini_plan.notional or "0"), 252.0, places=2)
+
+    def test_seed_attempted_stops_repeated_http_410_spam(self) -> None:
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="abcdef12",
+            symbols=["MR_A_YES.POLYMARKET"],
+            picks=["MR_A_YES.POLYMARKET"],
+            tokens={"MR_A_YES.POLYMARKET": "tok_mr"},
+        )
+        mr_book = {"MR_A_YES.POLYMARKET": bot.BookQuote(0.495, 0.505, touch_ask_usd=1_000.0, near_bid_usd=2_000.0)}
+
+        def fake_api(base: str, key: str, path: str, payload: object = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "100000", "buying_power": "100000"}
+            return {"items": []}
+
+        with patch.object(bot, "api_json", side_effect=fake_api), patch.object(
+            bot, "fetch_public_books", return_value=mr_book
+        ), patch.object(bot, "fetch_price_history", side_effect=RuntimeError("HTTP 410 Gone")) as mock_seed:
+            bot.run_step(state)
+            bot.run_step(state)
+        self.assertEqual(mock_seed.call_count, 1)
+        self.assertIn("MR_A_YES.POLYMARKET", state.seed_attempted)
+        self.assertNotIn("MR_A_YES.POLYMARKET", state.history_seeded)
 
 
 class TestSandboxEntrypoint(unittest.TestCase):
