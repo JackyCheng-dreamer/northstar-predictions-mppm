@@ -136,7 +136,7 @@ CARRY_STOP_CEIL = 0.88
 CARRY_ENTRY_AVG_FLOOR = 0.90
 DEFAULT_PRICE_INCREMENT = 0.01
 DEFAULT_QTY_INCREMENT = 0.01
-STALE_LIMIT_MAX_AGE_SEC = 240.0
+STALE_LIMIT_MAX_AGE_SEC = 2700.0
 STALE_LIMIT_MAX_BID_DRIFT = 0.015
 PENDING_CANCEL_STATUSES: frozenset[str] = frozenset({"pending_cancel", "canceling", "cancelling"})
 OPEN_ORDER_STATUSES: frozenset[str] = (
@@ -631,6 +631,7 @@ class BotState:
     carry_symbols: set[str] = field(default_factory=set)
     history_seeded: set[str] = field(default_factory=set)
     seed_attempted: set[str] = field(default_factory=set)
+    close_only_symbols: set[str] = field(default_factory=set)
     enable_mr_new_entries: bool = field(default_factory=lambda: ENABLE_MR_NEW_ENTRIES)
 
     def next_client_order_id(self) -> str:
@@ -660,6 +661,7 @@ def load_bot_state(path: Path | None) -> dict[str, Any]:
             "last_trade_at": {},
             "ends_at_by_symbol": {},
             "instrument_meta": {},
+            "close_only_symbols": [],
         }
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -669,6 +671,7 @@ def load_bot_state(path: Path | None) -> dict[str, Any]:
             "last_trade_at": {},
             "ends_at_by_symbol": {},
             "instrument_meta": {},
+            "close_only_symbols": [],
         }
     entry_prices: dict[str, float] = {}
     for k, v in (raw.get("entry_prices") or {}).items():
@@ -699,12 +702,17 @@ def load_bot_state(path: Path | None) -> dict[str, Any]:
                     "qty_increment": _safe_pos_float(v.get("qty_increment")),
                     "min_qty": _safe_pos_float(v.get("min_qty")),
                 }
+    close_only_symbols: list[str] = []
+    raw_close_only = raw.get("close_only_symbols")
+    if isinstance(raw_close_only, list):
+        close_only_symbols = sorted({str(s).strip() for s in raw_close_only if isinstance(s, str) and s.strip()})
     return {
         "last_seq": max(0, int(raw.get("last_seq") or 0)),
         "entry_prices": entry_prices,
         "last_trade_at": last_trade_at,
         "ends_at_by_symbol": ends_at_by_symbol,
         "instrument_meta": instrument_meta,
+        "close_only_symbols": close_only_symbols,
     }
 
 
@@ -716,13 +724,14 @@ def save_bot_state(state: BotState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     doc = {
-        "version": 2,
+        "version": 3,
         "commit8": state.commit8,
         "last_seq": max(0, state.seq - 1),
         "entry_prices": dict(state.entry_prices),
         "last_trade_at": dict(state.last_trade_at),
         "ends_at_by_symbol": dict(state.ends_at_by_symbol),
         "instrument_meta": dict(state.instrument_meta),
+        "close_only_symbols": sorted(state.close_only_symbols),
         "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     payload = json.dumps(doc, indent=2, sort_keys=True) + "\n"
@@ -1899,6 +1908,8 @@ def pick_contracts(state: BotState) -> list[str]:
                 sym = str(i["symbol"]).strip()
                 if not is_prediction_symbol(sym):
                     continue
+                if sym in state.close_only_symbols:
+                    continue
                 if str(i.get("venue", "")).upper() != "POLYMARKET":
                     continue
                 listed.append(sym)
@@ -2214,6 +2225,33 @@ def parse_volume_cap_max_qty(error_text: str) -> float | None:
     if match:
         return _safe_pos_float(match.group(1))
     return None
+
+
+def is_close_only_error(error_text: str) -> bool:
+    """Return True if an HTTP 422 order refusal indicates the instrument is close_only."""
+    if "HTTP 422" not in error_text:
+        return False
+    brace = error_text.find("{")
+    if brace >= 0:
+        try:
+            doc = json.loads(error_text[brace:])
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict):
+            details = doc.get("details")
+            if not isinstance(details, dict) and isinstance(doc.get("error"), dict):
+                details = doc["error"].get("details")
+            if isinstance(details, dict):
+                reason = str(details.get("reason") or "").strip().lower().replace("-", "_")
+                if reason == "close_only":
+                    return True
+            top_reason = str(doc.get("reason") or "").strip().lower().replace("-", "_")
+            if top_reason == "close_only":
+                return True
+    if re.search(r'"reason"\s*:\s*"close[_-]only"', error_text, re.IGNORECASE):
+        return True
+    low = error_text.lower()
+    return "close_only" in low or "close-only" in low
 
 
 def open_order_remaining_notional(order: OpenOrder, fallback_price: float = 0.5) -> float:
@@ -2637,8 +2675,12 @@ def run_step(state: BotState) -> None:
         if plan is None:
             continue
 
-        # Never duplicate buys or open new buys when open-order state is unknown.
+        # Never duplicate buys, reopen close_only instruments, or buy when open orders are unknown.
         if plan.side == "buy":
+            if symbol in state.close_only_symbols:
+                if carry_mode and len(carry_skips) < 6:
+                    carry_skips.append(f"{symbol}=close_only")
+                continue
             if not open_orders_ok:
                 if carry_mode and len(carry_skips) < 6:
                     carry_skips.append(f"{symbol}=open_orders_unavailable")
@@ -2666,6 +2708,12 @@ def run_step(state: BotState) -> None:
                 f"reason={plan.reason} id={client_order_id}: {err_text}"
             )
             is_422 = "HTTP 422" in err_text
+            if is_422 and plan.side == "buy" and is_close_only_error(err_text):
+                state.close_only_symbols.add(symbol)
+                state.last_trade_at[symbol] = now
+                save_bot_state(state)
+                print(f"[{ts}] MARK_CLOSE_ONLY {symbol} (persisted; skipping future add/open buys)")
+                continue
             if is_422 and plan.side == "buy" and plan.order_type == "limit":
                 max_qty = parse_volume_cap_max_qty(err_text)
                 if max_qty is not None:
@@ -2973,7 +3021,7 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
         status="open",
         qty=200.0,
         limit_price=0.977,
-        created_at=now - 300.0,
+        created_at=now - (STALE_LIMIT_MAX_AGE_SEC + 60.0),
     )
 
     out_of_class_refused = False
@@ -2986,7 +3034,8 @@ def run_dry_run(commit8: str = "00000000") -> dict[str, Any]:
     noisy_mppm = compute_mppm_gamma10([0.08, -0.07, 0.09, -0.06, 0.07, -0.08, 0.06, -0.06])
     return {
         "mode": "dry-run",
-        "version": "v3.1",
+        "version": "v3.2",
+        "stale_limit_max_age_sec": STALE_LIMIT_MAX_AGE_SEC,
         "carry_max_end_iso": CARRY_MAX_END_ISO,
         "mr_new_entries_enabled": ENABLE_MR_NEW_ENTRIES,
         "mr_blocked_by_default": mr_buy_plan is None,
@@ -3096,6 +3145,7 @@ def main(argv: list[str] | None = None) -> int:
         exit_edge_min=exit_edge_min,
         stop_loss_frac=stop_loss_frac,
         state_file=state_file,
+        close_only_symbols=set(persisted["close_only_symbols"]),
         enable_mr_new_entries=enable_mr_new_entries,
     )
     print(

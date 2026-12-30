@@ -233,7 +233,8 @@ class TestSelectionAndSizing(unittest.TestCase):
         self.assertTrue(doc["vwap_guard_blocked"])
         self.assertTrue(doc["bind_order_protected"])
         self.assertTrue(doc["stale_limit_detected"])
-        self.assertEqual(doc["version"], "v3.1")
+        self.assertEqual(doc["version"], "v3.2")
+        self.assertEqual(doc["stale_limit_max_age_sec"], 2700.0)
         self.assertEqual(doc["max_total_exposure_frac"], 0.985)
         self.assertEqual(doc["passive_only_exposure_frac"], 0.94)
         self.assertFalse(doc["mr_new_entries_enabled"])
@@ -1052,7 +1053,7 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
                     "status": "open",
                     "qty": "500",
                     "limit_price": "0.975",
-                    "created_at": now - 241.0,
+                    "created_at": now - 2701.0,
                 },
                 {
                     "id": "ord_drift",
@@ -1075,7 +1076,7 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
                     "status": "open",
                     "qty": "500",
                     "limit_price": "0.975",
-                    "created_at": now - 60.0,
+                    "created_at": now - 260.0,
                 },
                 {
                     "id": "ord_sell",
@@ -1410,7 +1411,7 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
                     "status": "open",
                     "qty": "100",
                     "limit_price": "0.97",
-                    "accepted_at": int((now - 300) * 1e3),  # ms epoch
+                    "accepted_at": int((now - 2800) * 1e3),  # ms epoch (> 2700s stale limit TTL)
                 },
             ]
         }
@@ -1419,7 +1420,7 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
         self.assertTrue(parsed[0].cancel_requested)
         self.assertAlmostEqual(parsed[0].created_at, now - 500, delta=0.01)
         self.assertAlmostEqual(parsed[1].created_at, now - 400, delta=0.01)
-        self.assertAlmostEqual(parsed[2].created_at, now - 300, delta=0.01)
+        self.assertAlmostEqual(parsed[2].created_at, now - 2800, delta=0.01)
         # qty="0" becomes None so notional fallback ($450) is reserved instead of $0.
         self.assertIsNone(parsed[0].qty)
         self.assertAlmostEqual(bot.open_order_remaining_notional(parsed[0]), 450.0, places=6)
@@ -1474,7 +1475,7 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
                             "status": "open",
                             "qty": "50",
                             "limit_price": "0.977",
-                            "accepted_at": now - 300.0,
+                            "accepted_at": now - 2750.0,
                         },
                         {
                             "id": "ord_rest_stop",
@@ -1767,6 +1768,186 @@ class TestV3ExecutionAndOrderHygiene(unittest.TestCase):
             with patch.object(bot.signal, "signal") as mock_sig:
                 bot.install_signal_handlers()
             mock_sig.assert_called_once_with(bot.signal.SIGHUP, bot.signal.SIG_IGN)
+
+    def test_close_only_422_persists_and_skips_next_cycle_while_keeping_exits(self) -> None:
+        sym = "WILL_BITCOIN_REACH_55K_IN_DECEMBER_2026_NO.POLYMARKET"
+        err_msg = (
+            'HTTP 422 /v1/orders: {"code":"order_refused",'
+            '"details":{"pending":"0","position":"905.33","reason":"close_only"},'
+            '"message":"off the venue\'s list"}'
+        )
+        self.assertTrue(bot.is_close_only_error(err_msg))
+        self.assertTrue(bot.is_close_only_error('HTTP 422 /v1/orders: {"reason":"close-only"}'))
+        self.assertFalse(bot.is_close_only_error('HTTP 422 /v1/orders: {"details":{"reason":"volume_cap"}}'))
+        self.assertFalse(bot.is_close_only_error("HTTP 500 /v1/orders: close_only"))
+
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        q_ok = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 8000.0),),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=7_808.0,
+            near_ask_usd=7_840.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "bot_state.json"
+            state = bot.BotState(
+                base_url="https://api.predicted.gg",
+                api_key="k",
+                commit8="deadbeef",
+                symbols=[sym],
+                picks=[sym],
+                carry_symbols={sym},
+                ends_at_by_symbol={sym: ends_at},
+                instrument_meta={sym: {"event_id": "evt_btc", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0}},
+                state_file=state_path,
+                seq=100,
+            )
+            calls: list[str] = []
+
+            def fake_api_refuse(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+                if path == "/v1/account":
+                    return {"equity": "100000", "cash": "10000"}
+                if path == "/v1/positions":
+                    return {"items": [{"symbol": sym, "qty": "905.33", "avg_cost": "0.97", "mark_price": "0.978"}]}
+                if path.startswith("/v1/orders?status=open"):
+                    return {"items": []}
+                if path == "/v1/orders" and isinstance(payload, dict):
+                    calls.append(f"{payload['side']} {payload['type']}")
+                    raise RuntimeError(err_msg)
+                raise AssertionError(f"unexpected {method} {path}")
+
+            with patch.object(bot, "api_json", side_effect=fake_api_refuse), patch.object(
+                bot, "fetch_public_books", return_value={sym: q_ok}
+            ), patch.object(bot.time, "time", return_value=now):
+                bot.run_step(state)
+
+            self.assertEqual(calls, ["buy limit"])
+            self.assertIn(sym, state.close_only_symbols)
+            # Persists cleanly across restart.
+            loaded = bot.load_bot_state(state_path)
+            self.assertIn(sym, loaded["close_only_symbols"])
+
+            restarted = bot.BotState(
+                base_url="https://api.predicted.gg",
+                api_key="k",
+                commit8="deadbeef",
+                symbols=[sym],
+                picks=[sym],
+                carry_symbols={sym},
+                ends_at_by_symbol={sym: ends_at},
+                instrument_meta={sym: {"event_id": "evt_btc", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0}},
+                state_file=state_path,
+                close_only_symbols=set(loaded["close_only_symbols"]),
+                seq=200,
+            )
+            calls_next: list[str] = []
+
+            def fake_api_next(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+                if path == "/v1/account":
+                    return {"equity": "100000", "cash": "10000"}
+                if path == "/v1/positions":
+                    return {"items": [{"symbol": sym, "qty": "905.33", "avg_cost": "0.97", "mark_price": "0.978"}]}
+                if path.startswith("/v1/orders?status=open"):
+                    return {"items": []}
+                if path == "/v1/orders" and isinstance(payload, dict):
+                    calls_next.append(f"{payload['side']} {payload['type']}")
+                    return {"order": {"id": "o_stop", "status": "accepted"}, "receipt": {"order_id": "o_stop"}}
+                raise AssertionError(f"unexpected {method} {path}")
+
+            # Past cooldown: buy is STILL skipped permanently for this symbol.
+            with patch.object(bot, "api_json", side_effect=fake_api_next), patch.object(
+                bot, "fetch_public_books", return_value={sym: q_ok}
+            ), patch.object(bot.time, "time", return_value=now + 3600.0):
+                bot.run_step(restarted)
+            self.assertEqual(calls_next, [])
+
+            # Emergency stop sell MUST still execute on a close_only symbol!
+            crash_q = bot.BookQuote(0.85, 0.86, bids=((0.85, 8000.0),))
+            with patch.object(bot, "api_json", side_effect=fake_api_next), patch.object(
+                bot, "fetch_public_books", return_value={sym: crash_q}
+            ), patch.object(bot.time, "time", return_value=now + 3700.0):
+                bot.run_step(restarted)
+            self.assertEqual(calls_next, ["sell market"])
+
+    def test_passive_best_bid_ttl_2700s_and_no_duplicate_at_best_bid(self) -> None:
+        self.assertEqual(bot.STALE_LIMIT_MAX_AGE_SEC, 2700.0)
+        now = bot.CARRY_MAX_END_TS - 24.0 * 3600.0
+        ends_at = now + 12.0 * 3600.0
+        sym = "QUEUE_NO.POLYMARKET"
+        q = bot.BookQuote(
+            0.976,
+            0.980,
+            bids=((0.976, 8000.0),),
+            asks=((0.980, 8000.0),),
+            near_bid_usd=7_808.0,
+            near_ask_usd=7_840.0,
+        )
+        # Resting at best_bid=0.976 for 260s -> MUST stay resting (preserve FIFO queue) and NOT duplicate.
+        state = bot.BotState(
+            base_url="https://api.predicted.gg",
+            api_key="k",
+            commit8="deadbeef",
+            symbols=[sym],
+            picks=[sym],
+            carry_symbols={sym},
+            ends_at_by_symbol={sym: ends_at},
+            instrument_meta={sym: {"event_id": "evt_q", "price_increment": 0.001, "qty_increment": 0.01, "min_qty": 5.0}},
+        )
+        events: list[str] = []
+
+        def fake_api_260(base: str, key: str, path: str, payload: object = None, *, method: str | None = None) -> dict[str, object]:
+            if path == "/v1/account":
+                return {"equity": "100000", "cash": "10000"}
+            if path == "/v1/positions":
+                return {"items": []}
+            if path.startswith("/v1/orders?status=open"):
+                return {
+                    "items": [
+                        {
+                            "id": "ord_queue",
+                            "client_order_id": "mf1.deadbeef.77",
+                            "symbol": sym,
+                            "side": "buy",
+                            "type": "limit",
+                            "status": "open",
+                            "qty": "500",
+                            "limit_price": "0.976",
+                            "accepted_at": now - 260.0,
+                        }
+                    ]
+                }
+            events.append(f"{method or 'POST'} {path}")
+            return {"ok": True}
+
+        with patch.object(bot, "api_json", side_effect=fake_api_260), patch.object(
+            bot, "fetch_public_books", return_value={sym: q}
+        ), patch.object(bot.time, "time", return_value=now):
+            bot.run_step(state)
+        self.assertEqual(events, [])
+
+        # Past 2700s -> cancelled cleanly.
+        ord_2701 = bot.OpenOrder(
+            order_id="ord_queue",
+            client_order_id="mf1.deadbeef.77",
+            symbol=sym,
+            side="buy",
+            order_type="limit",
+            status="open",
+            qty=500.0,
+            limit_price=0.976,
+            created_at=now - 2701.0,
+        )
+        self.assertIsNone(bot.stale_limit_reason(bot.OpenOrder(**{**ord_2701.__dict__, "created_at": now - 260.0}), q, now=now))
+        self.assertEqual(bot.stale_limit_reason(ord_2701, q, now=now), "age_2701s")
+        # Drift > 0.015 still cancels immediately regardless of age.
+        drift_q = bot.BookQuote(0.992, 0.995)
+        self.assertEqual(
+            bot.stale_limit_reason(bot.OpenOrder(**{**ord_2701.__dict__, "created_at": now - 30.0}), drift_q, now=now),
+            "drift_0.0160",
+        )
 
 
 if __name__ == "__main__":
